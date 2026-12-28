@@ -1,0 +1,46 @@
+name: lab
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src/**
+      - tests/lab/**
+      - Cargo.toml
+      - Cargo.lock
+      - project.mk
+      - .github/workflows/lab.yml
+  schedule:
+    - cron: "41 4 * * 2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make lab
+  mutants:
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          cd tests/lab
+          docker build -q -t scopewall-lab .
+          ./up.sh
+          tar -C ../.. --exclude=./target --exclude=./.git -cf - . | docker exec -i scopewall-machine sh -c 'mkdir -p /work/scopewall && cd /work/scopewall && tar -xf -'
+          docker exec scopewall-machine sh -c 'cd /work/scopewall && cargo build --locked'
+          ./mutants.py

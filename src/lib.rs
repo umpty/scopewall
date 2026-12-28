@@ -1,15 +1,26 @@
-#![forbid(unsafe_code)]
+pub mod addrplan;
+pub mod app;
+pub mod check;
+pub mod clock;
+pub mod dnswire;
+pub mod error;
+pub mod flows;
+pub mod hostnat;
+pub mod names;
+pub mod netscript;
+pub mod nftscript;
+pub mod packet;
+pub mod proof;
+pub mod protocol;
+pub mod ranges;
+pub mod record;
+pub mod report;
+pub mod resolve;
+pub mod scope;
+pub mod text;
 
-pub fn greet(name: &str) -> String {
-    format!("hello, {name}")
-}
+#[cfg(target_os = "linux")]
+pub mod linux;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn greets() {
-        assert_eq!(greet("world"), "hello, world");
-    }
-}
+pub const EXIT_NOT_STARTED: i32 = 70;
+pub const EXIT_NOT_PROVEN: i32 = 71;
