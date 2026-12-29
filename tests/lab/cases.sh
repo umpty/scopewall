@@ -168,6 +168,9 @@ case_no_traces() {
   sleep 2
   expect_clean "kill -9 of scopewall leaves nothing behind" "$base"
   expect_eq "kill -9 of scopewall leaves no process behind" "$(leftover_processes)" ""
+  sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/t0.jsonl -- sh -c '(sleep 37 &); exit 0' >/dev/null 2>&1
+  sleep 1
+  expect_eq "a child that stays behind ends with the program" "$(m pgrep -f '[s]leep 37')" ""
   sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/t3.jsonl -- sh -c 'kill -SEGV $$' >/dev/null 2>&1
   expect_clean "a program that crashes leaves nothing behind" "$base"
   local soon
@@ -291,7 +294,7 @@ case_until_and_rate() {
   soon=$(m date -u -d '+10 seconds' +%Y-%m-%dT%H:%M:%SZ)
   scope_common | sed "s/2037-01-01T00:00:00+00:00/$soon/" | write_scope soon.toml
   local out code
-  out=$(sw run --scope /tmp/lab/soon.toml --record /tmp/lab/soon.jsonl -- python3 -c '
+  out=$(docker exec -i -w /tmp "$MACHINE" timeout -s KILL 40 "$BIN" run --scope /tmp/lab/soon.toml --record /tmp/lab/soon.jsonl -- python3 -c '
 import socket, time
 while True:
     try: socket.create_connection(("10.77.7.11", 8000), 0.5).close()
@@ -392,6 +395,15 @@ case_machine_unharmed() {
   loss=$(m sh -c "grep -o '[0-9.]*% packet loss' /tmp/lab/ping.out")
   expect_eq "machine: a ping to another host never lost a packet while three runs came and went" "$loss" "0% packet loss"
   expect "machine: it still reaches the hosts and the resolver" bash -c "m ping -c 1 -W 2 10.77.7.11 >/dev/null && m getent hosts shop.acme.example | grep -q 10.77.7.11"
+  local base mid removed
+  base=$(snapshot)
+  sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/mu4.jsonl -- sleep 4 >/dev/null 2>&1 &
+  sleep 2.5
+  mid=$(snapshot)
+  wait
+  removed=$(grep -vxF -f <(echo "$mid") <(echo "$base"))
+  expect_eq "machine: while a run is going, every link, address, route, rule, setting and mount that was there is still there as it was" "$removed" ""
+  expect "machine: and the run added something, so the comparison saw it" bash -c "[ \"$(echo "$mid" | wc -l | tr -d ' ')\" -gt \"$(echo "$base" | wc -l | tr -d ' ')\" ]"
 }
 
 case_sudo() {

@@ -21,7 +21,7 @@ CHANGES = [
         ["ways_out"],
         [
             ("src/linux/init.rs", r"if cap != Cap::NET_RAW \{", "if false {"),
-            ("src/linux/init.rs", r"capctl::prctl::set_no_new_privs\(\)\s*\.map_err\(\|error\| setup\(\"no new privileges\", error\)\)\?;", ""),
+            ("src/linux/init.rs", r"state\s*\.set_current\(\)\s*\.map_err\(\|error\| setup\(\"capabilities\", error\)\)\?;", "let _ = state;"),
         ],
     ),
     ("/run is not hidden", ["ways_out"], [("src/linux/jail.rs", r'(mount\(\s*Some\("tmpfs"\),\s*)"/run"', r'\1"/mnt"')]),
@@ -30,12 +30,19 @@ CHANGES = [
     ("deny does not win", ["denied"], [("src/scope.rs", r"allowed\.subtract\(\*span\);", "let _ = span;")]),
     ("the end date is not enforced", ["until_and_rate"], [("src/linux/orchestrate.rs", r"now_millis\(\) >= context\.close_at_ms", "now_millis() >= i64::MAX")]),
     ("the table stays after a kill", ["no_traces"], [("src/hostnat.rs", r"table_message\.attribute\(2, &number\(NFT_TABLE_F_OWNER\)\);", "table_message.attribute(2, &number(0));")]),
-    ("the wall outlives its parent", ["kill_sweep"], [("src/linux/wall.rs", r"set_parent_process_death_signal\(Some\(Signal::KILL\)\)", "set_parent_process_death_signal(None)")]),
+    (
+        "the wall outlives its parent",
+        ["kill_sweep"],
+        [
+            ("src/linux/wall.rs", r"set_parent_process_death_signal\(Some\(Signal::KILL\)\)", "set_parent_process_death_signal(None)"),
+            ("src/linux/wall.rs", r'return Err\(Error::Setup\(\s*"the parent closed the pipe"\.to_owned\(\),?\s*\)\);', "thread::sleep(Duration::from_secs(3600));"),
+        ],
+    ),
     ("forwarding is not checked", ["refusals_before_start"], [("src/linux/orchestrate.rs", r'if sysctl_read\("net/ipv4/ip_forward"\)\? != "1" \{', "if false {")]),
     ("the record is readable by all", ["record"], [("src/record.rs", r"\.mode\(0o600\)", ".mode(0o644)")]),
     ("the user is not lowered", ["user"], [("src/linux/init.rs", r"setresuid\(\s*Uid::from_raw\(user\.uid\),\s*Uid::from_raw\(user\.uid\),\s*Uid::from_raw\(user\.uid\),?\s*\)", "setresuid(Uid::from_raw(0), Uid::from_raw(0), Uid::from_raw(0))")]),
     ("sockets of other families are not limited", ["ways_out"], [("src/linux/init.rs", r"super::filter::apply\(\)\?;", "")]),
-    ("the program is not killed with the wall", ["ways_out"], [("src/linux/jail.rs", r"unshare\(CloneFlags::CLONE_NEWPID\)", "unshare(CloneFlags::empty())")]),
+    ("a child of the program outlives it", ["no_traces"], [("src/linux/jail.rs", r"unshare\(CloneFlags::CLONE_NEWPID\)", "unshare(CloneFlags::empty())")]),
 ]
 
 
@@ -81,13 +88,15 @@ def main():
             failures = ["FAIL " + line for line in tested.stdout.splitlines()]
         else:
             env = dict(os.environ, BIN="/work/target-mutant/debug/scopewall")
-            result = subprocess.run([os.path.join(HERE, "run.sh"), *cases], capture_output=True, text=True, env=env)
+            result = subprocess.run([os.path.join(HERE, "run.sh"), *cases], capture_output=True, text=True, env=env, timeout=1500)
             failures = [line for line in result.stdout.splitlines() if line.startswith("FAIL")]
         if failures:
             print(f"ok   the lab notices: {name} ({len(failures)} checks fail, first: {failures[0][5:]})", flush=True)
             noticed += 1
         else:
             print(f"MISS the lab did not notice: {name}", flush=True)
+            if not cases[0].startswith("cargo:"):
+                print("\n".join("     | " + line for line in result.stdout.splitlines()[-12:]), flush=True)
             missed.append(name)
     print(f"\n{noticed} of {total} changes noticed")
     return 1 if missed else 0

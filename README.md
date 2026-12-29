@@ -121,7 +121,7 @@ A file with a mistake is refused with every mistake listed, and the exit code is
 - The host decides whether forwarded packets get out. A firewall that drops them leaves the program without network. The proof still holds.
 - The entries that the kernel keeps for connections that were translated are removed by the kernel itself after a time.
 - A program that ends while its children still run takes them with it: when the program ends, the run is over.
-- Only the kinds of sockets that belong to a network are allowed: IPv4, IPv6, raw packets, local sockets and the kernel's own. Sockets that are not scoped to a network (vsock, bluetooth and the like) and `io_uring` are refused. 32-bit programs do not run.
+- Only the kinds of sockets that belong to a network are allowed: IPv4, IPv6, raw packets, local sockets and the kernel's own. Sockets that are not scoped to a network (vsock, bluetooth and the like) and `io_uring` are refused.
 - Addresses of cloud providers are not recognised. Ask first when a range is theirs.
 - It starts in about 0.4 seconds.
 - Linux only. `check` also works elsewhere.
