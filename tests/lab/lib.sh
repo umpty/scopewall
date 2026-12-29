@@ -27,7 +27,14 @@ got: $2"; fi; }
 
 machine_mac() { m sh -c "ip -j addr | jq -r '.[] | select(.addr_info[]? | .local==\"10.77.7.2\") | .address' | head -1"; }
 
+ensure_listeners() {
+  docker exec swl-in pgrep -f listen.py >/dev/null || docker exec -d swl-in python3 /listen.py /heard.log $IN4 $IN6
+  docker exec swl-out pgrep -f listen.py >/dev/null || docker exec -d swl-out python3 /listen.py /heard.log $OUT4 $OUT6
+  docker exec swl-dns pgrep -f dns.py >/dev/null || docker exec -d swl-dns python3 /dns.py
+}
+
 listeners_reset() {
+  ensure_listeners
   for c in swl-in swl-out; do docker exec "$c" sh -c ': > /heard.log; pkill tcpdump; rm -f /cap.pcap'; done
   local mac; mac=$(machine_mac)
   for c in swl-in swl-out; do docker exec -d "$c" tcpdump -U -n -i eth0 -w /cap.pcap "ether src $mac and not arp and not (icmp6 and ip6[40] >= 130 and ip6[40] <= 143)"; done
@@ -77,5 +84,5 @@ expect_clean() {
 
 summary() { echo; echo "$PASSED passed, $FAILED failed"; [ "$FAILED" -eq 0 ]; }
 
-export -f lab_dns real_dns m msh sw swuser write_scope ok bad expect expect_eq expect_same expect_clean heard captured captured_lines snapshot leftover_processes machine_mac
+export -f ensure_listeners lab_dns real_dns m msh sw swuser write_scope ok bad expect expect_eq expect_same expect_clean heard captured captured_lines snapshot leftover_processes machine_mac
 export MACHINE WORK BIN IN4 OUT4 IN6 OUT6

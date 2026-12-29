@@ -25,7 +25,7 @@ use crate::linux::sys::{now_millis, random_u64, sysctl_read, sysctl_set};
 use crate::linux::tools::Tools;
 use crate::names;
 use crate::netscript;
-use crate::proof::{Evidence, judge};
+use crate::proof::{Evidence, Proof, judge};
 use crate::protocol::{
     FromJail, FromWall, JailConfig, ToJail, ToWall, UserSpec, WallConfig, WallFinal, spans_to_wire,
 };
@@ -305,6 +305,7 @@ fn launch(prepared: &Prepared<'_>, say: &Say, record: &mut Record) -> Result<i32
     let final_data = wait_final(&session.receiver, record, &prepared.policy, &mut outcome);
     let record_path = record.path().display().to_string();
     Ok(conclude(
+        say,
         record,
         &record_path,
         scope,
@@ -674,6 +675,7 @@ fn wait_final(
 }
 
 fn conclude(
+    say: &Say,
     record: &mut Record,
     record_path: &str,
     scope: &Scope,
@@ -687,6 +689,7 @@ fn conclude(
     if let Some(data) = final_data {
         evidence.counts = data.counts;
         evidence.program_frames_counted_by_kernel = data.program_frames_counted_by_kernel;
+        evidence.program_frames_lost_by_kernel = data.program_frames_lost_by_kernel;
         evidence.uplink_frames_counted_by_kernel = data.uplink_frames_counted_by_kernel;
         evidence.wall_reported_the_end = true;
         for group in &data.groups {
@@ -705,8 +708,17 @@ fn conclude(
         }
     }
     let proof = judge(&evidence);
-    always(&report::refused_line(final_data));
-    always(&report::proof_text(&proof, &evidence.counts));
+    let all_well = proof == Proof::Inside
+        && !outcome.stopped_by_scope
+        && outcome.wall_lost.is_none()
+        && outcome.jail_lost.is_none();
+    if all_well {
+        say.line(&report::refused_line(final_data));
+        say.line(&report::proof_text(&proof, &evidence.counts));
+    } else {
+        always(&report::refused_line(final_data));
+        always(&report::proof_text(&proof, &evidence.counts));
+    }
     if let Some(reason) = &outcome.wall_lost {
         always(&format!("the wall stopped: {}", clean(reason)));
     }
@@ -733,7 +745,7 @@ fn conclude(
         time: Timestamp::now(),
     };
     record.line(&report::end_event(&end), true);
-    always(&format!("record: {}", clean(record_path)));
+    say.line(&format!("record: {}", clean(record_path)));
     code
 }
 

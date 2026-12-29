@@ -122,7 +122,16 @@ def frames(host):
     except Exception: return False
     finally: s.close()
 
+def other_protocol(host, number):
+    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, number)
+    try:
+        s.sendto(b"\0" * 16, (host, 0)); return True
+    except Exception: return False
+    finally: s.close()
+
 for host in outs4:
+    for number, label in ((47, "gre"), (50, "esp"), (132, "sctp")):
+        sent("protocol %s %s" % (label, host), other_protocol(host, number))
     sent("ethernet frames " + host, frames(host))
     note("tcp " + host, tcp(host))
     note("udp " + host, udp(host))

@@ -4,6 +4,7 @@ use crate::flows::Counts;
 pub struct Evidence {
     pub counts: Counts,
     pub program_frames_counted_by_kernel: Option<u64>,
+    pub program_frames_lost_by_kernel: Option<u64>,
     pub uplink_frames_counted_by_kernel: Option<u64>,
     pub watched_from_before_start: bool,
     pub wall_reported_the_end: bool,
@@ -37,8 +38,16 @@ pub fn judge(evidence: &Evidence) -> Proof {
     match evidence.program_frames_counted_by_kernel {
         Some(kernel) if kernel == counts.from_program => {}
         Some(kernel) => reasons.push(format!(
-            "the kernel counted {kernel} frames from the program and the watch saw {}",
-            counts.from_program
+            "the kernel counted {kernel} frames from the program and the watch saw {}{}",
+            counts.from_program,
+            match evidence.program_frames_lost_by_kernel {
+                Some(lost) if lost > 0 => format!(" (the kernel also dropped {lost} of them)"),
+                _ if counts.set_aside_to_the_wall > 0 => format!(
+                    " ({} frames to the wall were set aside as its own)",
+                    counts.set_aside_to_the_wall
+                ),
+                _ => String::new(),
+            }
         )),
         None => reasons
             .push("the frames from the program could not be counted by the kernel".to_owned()),
@@ -76,6 +85,7 @@ mod tests {
                 ..Counts::default()
             },
             program_frames_counted_by_kernel: Some(10),
+            program_frames_lost_by_kernel: Some(0),
             uplink_frames_counted_by_kernel: Some(4),
             watched_from_before_start: true,
             wall_reported_the_end: true,

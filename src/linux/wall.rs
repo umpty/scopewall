@@ -190,8 +190,6 @@ fn build(
         config,
         plan,
         allowed,
-        baseline_rx: 0,
-        baseline_tx: 0,
         test_routes: Vec::new(),
         selftest_base: None,
         nft_rate_base: 0,
@@ -238,6 +236,7 @@ fn serve(
             }
             ToWall::Close => close(&state.tools, shared),
             ToWall::Finish => {
+                state.silence();
                 state.settle(shared);
                 shared.stop.store(true, Ordering::SeqCst);
                 let _ = watcher.join();
@@ -346,6 +345,15 @@ fn verify_rules(tools: &Tools) -> Result<(), Error> {
     Ok(())
 }
 
+/// What the kernel dropped or found wrong on the way in, to explain a count that does not match.
+fn link_lost(tools: &Tools, name: &str) -> Option<u64> {
+    let text = tools.ip(&["-s", "-j", "link", "show", "dev", name]).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let rx = value.get(0)?.get("stats64")?.get("rx")?;
+    let count = |key: &str| rx.get(key).and_then(serde_json::Value::as_u64);
+    Some(count("errors")? + count("dropped")?)
+}
+
 pub fn link_packets(tools: &Tools, name: &str) -> Result<(u64, u64), Error> {
     let text = tools.ip(&["-s", "-j", "link", "show", "dev", name])?;
     let value: serde_json::Value = serde_json::from_str(&text)
@@ -390,8 +398,6 @@ struct State {
     config: WallConfig,
     plan: Plan,
     allowed: SpanSet,
-    baseline_rx: u64,
-    baseline_tx: u64,
     test_routes: Vec<String>,
     selftest_base: Option<(u64, u64)>,
     nft_rate_base: u64,
@@ -447,15 +453,12 @@ impl State {
             sysctl_set("net/ipv6/conf/all/forwarding", "1")?;
         }
         self.start_dns(shared)?;
-        self.rebase()?;
+        self.rebase();
         Ok(())
     }
 
-    fn rebase(&mut self) -> Result<(), Error> {
-        self.baseline_rx = link_packets(&self.tools, INNER_IF)?.0;
-        self.baseline_tx = link_packets(&self.tools, UPLINK_IF)?.1;
+    fn rebase(&mut self) {
         self.nft_rate_base = nft_counter(&self.tools, nftscript::COUNTER_RATE).unwrap_or(0);
-        Ok(())
     }
 
     fn start_dns(&self, shared: &Arc<Shared>) -> Result<(), Error> {
@@ -581,32 +584,35 @@ impl State {
         }
         thread::sleep(Duration::from_millis(300));
         if let Ok(mut observer) = shared.observer.lock() {
-            observer.reset();
+            observer.forget_connections();
         }
-        if self.rebase().is_err() {
-            return (false, "the counters could not be read".to_owned());
-        }
+        self.rebase();
         (true, format!("{expected} probes refused, none left"))
     }
 
-    /// Waits until the watch has seen as many frames as the kernel counted, so that the last frames are not mistaken for lost ones.
+    /// Takes the links down. What the program's side still sends then (reports of its own kernel, sent after the program
+    /// ended) is dropped before it is counted, so the count of the kernel and the watch can be made equal.
+    fn silence(&self) {
+        for link in [INNER_IF, UPLINK_IF] {
+            let _ = self.tools.ip(&["link", "set", link, "down"]);
+        }
+    }
+
+    /// Waits until the watch has seen as many frames as the kernel counted, and until that stays so for a moment,
+    /// so that the last frames are not mistaken for lost ones.
     fn settle(&self, shared: &Shared) {
         let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(3) {
+        let mut steady = 0;
+        while started.elapsed() < Duration::from_secs(3) && steady < 3 {
             let Ok(counts) = shared.observer.lock().map(|observer| observer.counts()) else {
                 return;
             };
-            let rx = link_packets(&self.tools, INNER_IF)
-                .map(|(rx, _)| rx.saturating_sub(self.baseline_rx));
-            let tx = link_packets(&self.tools, UPLINK_IF)
-                .map(|(_, tx)| tx.saturating_sub(self.baseline_tx));
-            if rx.is_ok_and(|rx| rx == counts.from_program)
-                && tx.is_ok_and(|tx| tx == counts.left_the_wall + counts.unexpected_on_uplink)
-            {
-                thread::sleep(Duration::from_millis(100));
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
+            let rx = link_packets(&self.tools, INNER_IF).map(|(rx, _)| rx);
+            let tx = link_packets(&self.tools, UPLINK_IF).map(|(_, tx)| tx);
+            let equal = rx.is_ok_and(|rx| rx == counts.from_program)
+                && tx.is_ok_and(|tx| tx == counts.left_the_wall + counts.unexpected_on_uplink);
+            steady = if equal { steady + 1 } else { 0 };
+            thread::sleep(Duration::from_millis(60));
         }
     }
 
@@ -628,12 +634,8 @@ impl State {
             ),
             Err(_) => (crate::flows::Counts::default(), Vec::new(), 0, Vec::new()),
         };
-        let rx = link_packets(&self.tools, INNER_IF)
-            .ok()
-            .map(|(rx, _)| rx.saturating_sub(self.baseline_rx));
-        let tx = link_packets(&self.tools, UPLINK_IF)
-            .ok()
-            .map(|(_, tx)| tx.saturating_sub(self.baseline_tx));
+        let rx = link_packets(&self.tools, INNER_IF).ok().map(|(rx, _)| rx);
+        let tx = link_packets(&self.tools, UPLINK_IF).ok().map(|(_, tx)| tx);
         let rate_dropped = nft_counter(&self.tools, nftscript::COUNTER_RATE)
             .map(|now| now.saturating_sub(self.nft_rate_base));
         let names = shared.names.lock().map_or_else(
@@ -648,6 +650,7 @@ impl State {
         WallFinal {
             counts,
             program_frames_counted_by_kernel: rx,
+            program_frames_lost_by_kernel: link_lost(&self.tools, INNER_IF),
             uplink_frames_counted_by_kernel: tx,
             groups,
             other_groups,

@@ -74,6 +74,7 @@ pub struct Counts {
     pub from_program: u64,
     pub infra_from_program: u64,
     pub to_resolver: u64,
+    pub set_aside_to_the_wall: u64,
     pub unreadable_from_program: u64,
     pub left_the_wall: u64,
     pub unexpected_on_uplink: u64,
@@ -118,13 +119,15 @@ impl Observer {
         }
     }
 
-    /// Forgets what was counted so far, for the probes the wall sends itself before the program starts.
-    pub fn reset(&mut self) {
-        self.counts = Counts::default();
+    /// Forgets the connections of the probes that the wall sends itself before the program starts. The frames stay counted:
+    /// the kernel counts them from the first one on, and the two have to agree at the end.
+    pub fn forget_connections(&mut self) {
+        self.counts.allowed = 0;
+        self.counts.refused = 0;
+        self.counts.approximate = false;
         self.seen.clear();
         self.groups.clear();
         self.other_groups = 0;
-        self.violations.clear();
     }
 
     #[must_use]
@@ -169,6 +172,9 @@ impl Observer {
     pub fn watch_program(&mut self, bytes: &[u8]) -> Option<Event> {
         let frame = packet::parse(bytes)?;
         if self.is_not_from_the_program(&frame) {
+            if frame.destination_mac == self.addresses.wall_inner_mac {
+                self.counts.set_aside_to_the_wall += 1;
+            }
             return None;
         }
         self.counts.from_program += 1;

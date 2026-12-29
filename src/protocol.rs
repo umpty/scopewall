@@ -74,6 +74,7 @@ pub struct GroupWire {
 pub struct WallFinal {
     pub counts: Counts,
     pub program_frames_counted_by_kernel: Option<u64>,
+    pub program_frames_lost_by_kernel: Option<u64>,
     pub uplink_frames_counted_by_kernel: Option<u64>,
     pub groups: Vec<GroupWire>,
     pub other_groups: u64,

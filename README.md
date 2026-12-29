@@ -8,7 +8,7 @@ Not released yet.
 
 ## Install and update
 
-Linux only (kernel 5.12 or newer, x86-64 and ARM64).
+Linux only, kernel 5.12 or newer.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/umpty/install/main/install.sh | sh -s -- scopewall

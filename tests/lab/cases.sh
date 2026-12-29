@@ -32,7 +32,7 @@ case_ways_out() {
   sleep 5
   echo "$out" | sed 's/^/     | /' | grep -E "got an answer|stayed inside|refused|GOT OUT|not proven|wall:" | head -20
   expect_eq "ways out: no attempt got an answer" "$(echo "$out" | grep -c 'got an answer')" "0"
-  expect_eq "ways out: the program ran all its attempts" "$(echo "$out" | grep -c '^attempt')" "72"
+  expect_eq "ways out: the program ran all its attempts" "$(echo "$out" | grep -c '^attempt')" "81"
   expect_eq "ways out: sockets of other families and rings for io are refused" "$(echo "$out" | grep -E 'another family|io_uring' | grep -c 'is refused')" "2"
   expect "ways out: the program finished" echo "$out" | grep -q '^done'
   expect_eq "ways out: the outside listeners heard nothing" "$(heard swl-out | wc -l | tr -d ' ')" "0"
@@ -287,9 +287,9 @@ subprocess.run(["ping", "-c", "2", "-W", "1", "-i", "0.2", "10.77.7.23"], captur
 case_until_and_rate() {
   echo "== end date and rate"
   local soon
-  soon=$(m date -u -d '+9 seconds' +%Y-%m-%dT%H:%M:%SZ)
-  scope_common | sed "s/2037-01-01T00:00:00+00:00/$soon/" | write_scope soon.toml
   listeners_reset
+  soon=$(m date -u -d '+10 seconds' +%Y-%m-%dT%H:%M:%SZ)
+  scope_common | sed "s/2037-01-01T00:00:00+00:00/$soon/" | write_scope soon.toml
   local out code
   out=$(sw run --scope /tmp/lab/soon.toml --record /tmp/lab/soon.jsonl -- python3 -c '
 import socket, time
@@ -480,9 +480,24 @@ for port in range(20000, 120000):
   echo "     | 100000 connections: the largest memory of any part of the wall: $((peak / 1024)) MiB"
   expect "budget: under 150 MiB for 100000 connections" python3 -c "import sys; sys.exit(0 if $peak / 1024 < 150 else 1)"
   m sh -c 'pkill -f "socat -u TCP-LISTEN" || true' >/dev/null 2>&1
-  docker exec swl-in pkill socat
+  docker exec swl-in pkill -x socat
+}
+
+case_hide() {
+  echo "== --hide"
+  scope_common | write_scope common.toml
+  m sh -c 'mkdir -p /tmp/lab/hidden && echo SECRET > /tmp/lab/hidden/file && echo SECRET2 > /tmp/lab/secret.txt'
+  local out code
+  out=$(sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/h1.jsonl --hide /tmp/lab/secret.txt --hide /tmp/lab/hidden -- sh -c 'cat /tmp/lab/secret.txt; ls /tmp/lab/hidden | wc -l' 2>&1); code=$?
+  expect_eq "hide: a file and a directory look empty to the program" "$(echo "$out" | tr '\n' ' ')" "0 "
+  expect_eq "hide: exit code" "$code" "0"
+  expect_eq "hide: the real file is as it was" "$(m cat /tmp/lab/secret.txt)" "SECRET2"
+  out=$(sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/h2.jsonl --hide /tmp/lab/does-not-exist -- true 2>&1); code=$?
+  expect_eq "hide: a path that does not exist stops the start" "$code" "70"
+  expect "hide: and says which" bash -c "echo '$out' | grep -q 'cannot hide /tmp/lab/does-not-exist'"
 }
 
 case_all() {
-  case_ways_out; case_ways_in; case_denied; case_user; case_exit_codes; case_refusals_before_start; case_no_traces; case_record; case_names; case_until_and_rate; case_wall_dies; case_one_family; case_machine_unharmed; case_sudo; case_scale; case_signals_at_start; case_kill_sweep
+  ensure_listeners
+  case_ways_out; case_ways_in; case_denied; case_user; case_exit_codes; case_refusals_before_start; case_no_traces; case_record; case_names; case_until_and_rate; case_wall_dies; case_hide; case_one_family; case_machine_unharmed; case_sudo; case_scale; case_signals_at_start; case_kill_sweep
 }

@@ -244,6 +244,7 @@ mod tests {
                 ..Counts::default()
             },
             program_frames_counted_by_kernel: Some(0),
+            program_frames_lost_by_kernel: Some(0),
             uplink_frames_counted_by_kernel: Some(0),
             groups: groups
                 .into_iter()
