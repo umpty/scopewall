@@ -111,7 +111,7 @@ A file with a mistake is refused with every mistake listed, and the exit code is
 
 "Stayed inside" is only said when the whole run was watched. The watch is open before the program starts, and at the end the kernel's own count of the frames from the program and of the frames that left must equal what the watch saw. A frame that cannot be explained, a count that differs, a wall that stopped, a watch that lost packets: each of them gives "not proven" and 71, with the reason.
 
-### What it does not do
+### Limits
 
 - A host on the list can pass traffic on to others. A name on a shared address (a CDN) allows everybody at that address, and the name in the TLS greeting is not looked at. With Encrypted Client Hello it could not be.
 - The program is not stopped from asking a process of the same user on the same machine to connect for it, such as a terminal multiplexer. `/run`, `/var/run` and every socket in `/tmp` and `/var/tmp` are hidden from it, which covers the socket of a container engine and of the system bus. Hide other paths with `--hide`.
