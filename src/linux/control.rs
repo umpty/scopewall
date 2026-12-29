@@ -24,6 +24,11 @@ pub fn take(arguments: &[String]) -> Result<Control, Error> {
     })
 }
 
+/// Owns the one inherited pipe end named by an argument, and closes it for every program started later.
+pub fn take_one(argument: Option<&String>) -> Result<File, Error> {
+    Ok(File::from(own(number(argument)?)?))
+}
+
 fn number(argument: Option<&String>) -> Result<RawFd, Error> {
     let value: RawFd = argument.and_then(|text| text.parse().ok()).ok_or_else(|| {
         Error::Setup("a part of the wall was started without its pipes".to_owned())

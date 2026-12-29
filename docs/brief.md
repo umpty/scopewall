@@ -26,6 +26,7 @@ The tools below were used or read. Used means run in a container of our own on t
 | Scope in Burp, ZAP, Caido | Read | Good inside that tool | Holds only there | The idea of one list for everything |
 | nmap `--excludefile` | Read | Simple | Each tool has its own, forgotten once. Does not stop what the target does | |
 | nftables by hand | Used (the first attempts of this tool were that) | Does the work | No names, no record, easy to get wrong. A rule on the host changes the host and stays after a crash. Forgetting the IPv6 side leaves it open | The kind of rules |
+| `systemd-run -p IPAddressDeny=any -p IPAddressAllow=...` | Used (an independent review put it next to this tool, with raw frames from `nmap --send-eth`) | Nearest thing that most machines already have: no setup, stops ordinary connections | A raw frame reached the outside host in that trial. A denied address cannot be cut out of an allowed range (allow wins, from its manual). No pinned names, end date, record or proof | The idea of putting the limit on the program and not on the tool |
 | bubblewrap and `unshare --net` | Read | A program with no network at all | All or nothing | |
 
 ## What makes this one worth using

@@ -74,9 +74,9 @@ pub struct Counts {
     pub from_program: u64,
     pub infra_from_program: u64,
     pub to_resolver: u64,
-    pub set_aside_to_the_wall: u64,
     pub unreadable_from_program: u64,
     pub left_the_wall: u64,
+    pub answers_from_host: u64,
     pub unexpected_on_uplink: u64,
     pub violations: u64,
     pub allowed: u64,
@@ -86,9 +86,6 @@ pub struct Counts {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Addresses {
-    pub wall_inner_mac: [u8; 6],
-    pub wall_uplink_mac: [u8; 6],
-    pub host_uplink_mac: [u8; 6],
     pub program_v4: Ipv4Addr,
     pub program_v6: Option<Ipv6Addr>,
     pub resolvers: Vec<IpAddr>,
@@ -150,6 +147,12 @@ impl Observer {
         &self.violations
     }
 
+    /// The pieces of a split packet after the first are read from memory that the wall goes on to rewrite while they wait to be
+    /// read, so their source is not trusted: they belong to the packet that was judged by its first piece and by its destination.
+    fn is_the_programs(&self, ip: &Ip) -> bool {
+        ip.later || self.is_program_address(ip.source)
+    }
+
     fn is_program_address(&self, address: IpAddr) -> bool {
         match address {
             IpAddr::V4(v4) => v4 == self.addresses.program_v4,
@@ -157,27 +160,13 @@ impl Observer {
         }
     }
 
-    /// One packet socket sees every interface of the wall. What the wall itself sends, and what the host sends to it on the other
-    /// link, is not the program's. Every other frame is, whatever hardware address it claims: the kernel counted it as received from the program.
-    fn is_not_from_the_program(&self, frame: &Frame) -> bool {
-        let source = frame.source_mac;
-        source == [0; 6]
-            || source == self.addresses.wall_uplink_mac
-            || source == self.addresses.host_uplink_mac
-            || (source == self.addresses.wall_inner_mac
-                && frame.destination_mac != self.addresses.wall_inner_mac)
-    }
-
-    /// A frame that arrived at the wall from the program.
+    /// A frame that arrived at the wall from the program, as the kernel reports it: received on the inner link.
     pub fn watch_program(&mut self, bytes: &[u8]) -> Option<Event> {
-        let frame = packet::parse(bytes)?;
-        if self.is_not_from_the_program(&frame) {
-            if frame.destination_mac == self.addresses.wall_inner_mac {
-                self.counts.set_aside_to_the_wall += 1;
-            }
-            return None;
-        }
         self.counts.from_program += 1;
+        let Some(frame) = packet::parse(bytes) else {
+            self.counts.unreadable_from_program += 1;
+            return None;
+        };
         match frame.body {
             Body::Arp => {
                 self.counts.infra_from_program += 1;
@@ -212,13 +201,12 @@ impl Observer {
                             ..
                         }
                     )
-                    && self.is_program_address(ip.source)
+                    && self.is_the_programs(&ip)
                 {
                     self.counts.to_resolver += 1;
                     return None;
                 }
-                let verdict = if self.allowed.contains(ip.destination)
-                    && self.is_program_address(ip.source)
+                let verdict = if self.allowed.contains(ip.destination) && self.is_the_programs(&ip)
                 {
                     Verdict::Allowed
                 } else {
@@ -256,18 +244,27 @@ impl Observer {
         Event::Connection { target, verdict }
     }
 
-    /// A frame that the wall sent out on the side of the host.
+    /// A frame that the wall sent out on the side of the host, as the kernel reports it: sent on the uplink.
     pub fn watch_uplink(&mut self, bytes: &[u8]) -> Option<Event> {
-        let frame = packet::parse(bytes)?;
-        if frame.source_mac != self.addresses.wall_uplink_mac {
-            return None;
-        }
+        let Some(frame) = packet::parse(bytes) else {
+            return Some(self.unexpected("a frame that cannot be read"));
+        };
         self.leaving(&frame)
+    }
+
+    /// A frame that came back from the host on the uplink: only the ones that carry an internet packet count as an answer.
+    pub fn watch_downlink(&mut self, bytes: &[u8]) {
+        if let Some(frame) = packet::parse(bytes)
+            && let Body::Ip(ip) = frame.body
+            && !is_neighbour_chatter(&ip)
+        {
+            self.counts.answers_from_host += 1;
+        }
     }
 
     fn leaving(&mut self, frame: &Frame) -> Option<Event> {
         match frame.body {
-            Body::Ip(ip) if self.is_program_address(ip.source) => {
+            Body::Ip(ip) if self.is_the_programs(&ip) => {
                 self.counts.left_the_wall += 1;
                 if self.allowed.contains(ip.destination) {
                     return None;
@@ -279,7 +276,10 @@ impl Observer {
                 }
                 Some(Event::Violation { target })
             }
-            Body::Ip(_) => Some(self.unexpected("a packet that is not the program's")),
+            Body::Ip(ip) => Some(self.unexpected(&format!(
+                "a packet from {} that is not the program's",
+                ip.source
+            ))),
             Body::Arp => Some(self.unexpected("an ARP frame")),
             Body::Other(ethertype) => {
                 Some(self.unexpected(&format!("a frame of type 0x{ethertype:04x}")))
@@ -394,7 +394,6 @@ mod tests {
     use crate::ranges::Span;
 
     const UP: [u8; 6] = [2, 0, 0, 0, 0, 9];
-    const HOST: [u8; 6] = [2, 0, 0, 0, 0, 8];
 
     fn observer() -> Observer {
         let mut allowed = SpanSet::new();
@@ -403,9 +402,6 @@ mod tests {
         Observer::new(
             allowed,
             Addresses {
-                wall_inner_mac: W,
-                wall_uplink_mac: UP,
-                host_uplink_mac: HOST,
                 program_v4: "100.64.0.2".parse().unwrap(),
                 program_v6: Some("fd00::2".parse().unwrap()),
                 resolvers: vec!["100.64.0.1".parse().unwrap(), "fd00::1".parse().unwrap()],
@@ -617,43 +613,50 @@ mod tests {
     }
 
     #[test]
-    fn what_the_wall_and_the_host_say_to_each_other_is_not_the_programs() {
+    fn later_pieces_of_a_split_packet_are_judged_by_their_destination_only() {
         let mut observer = observer();
-        let from_host = ethernet(
-            HOST,
-            UP,
-            0x0800,
-            &ip4(v4("10.20.0.5"), v4("100.64.0.2"), 6, &tcp(80, 1, 0x12)),
-        );
-        assert!(observer.watch_program(&from_host).is_none());
-        let from_wall_on_the_uplink = ethernet(
-            UP,
-            HOST,
-            0x0800,
-            &ip4(v4("100.64.0.2"), v4("10.20.0.5"), 6, &tcp(1, 80, 2)),
-        );
-        assert!(observer.watch_program(&from_wall_on_the_uplink).is_none());
-        let loopback = ethernet(
-            [0; 6],
-            [0; 6],
-            0x0800,
-            &ip4(v4("127.0.0.1"), v4("127.0.0.1"), 6, &tcp(1, 80, 2)),
-        );
-        assert!(observer.watch_program(&loopback).is_none());
-        assert_eq!(observer.counts().from_program, 0);
-    }
-
-    #[test]
-    fn frames_that_are_not_from_the_program_are_ignored() {
-        let mut observer = observer();
-        let from_wall = ethernet(
-            W,
+        let mut piece = ethernet(
             P,
+            W,
             0x0800,
-            &ip4(v4("203.0.113.9"), v4("100.64.0.2"), 6, &tcp(80, 1000, 0x12)),
+            &ip4(v4("10.20.0.99"), v4("10.20.0.5"), 1, &[0; 40]),
         );
-        assert!(observer.watch_program(&from_wall).is_none());
-        assert_eq!(observer.counts().from_program, 0);
+        piece[14 + 6] = 0x00;
+        piece[14 + 7] = 0xb9;
+        assert!(matches!(
+            observer.watch_program(&piece),
+            Some(Event::Connection {
+                verdict: Verdict::Allowed,
+                ..
+            })
+        ));
+        assert!(observer.watch_uplink(&piece).is_none());
+        assert_eq!(observer.counts().left_the_wall, 1);
+        let mut elsewhere = ethernet(
+            P,
+            W,
+            0x0800,
+            &ip4(v4("10.20.0.99"), v4("203.0.113.9"), 1, &[0; 40]),
+        );
+        elsewhere[14 + 6] = 0x00;
+        elsewhere[14 + 7] = 0xb9;
+        assert!(matches!(
+            observer.watch_uplink(&elsewhere),
+            Some(Event::Violation { .. })
+        ));
+        let first = ethernet(
+            P,
+            W,
+            0x0800,
+            &ip4(v4("10.20.0.99"), v4("10.20.0.5"), 1, &[0; 40]),
+        );
+        assert!(matches!(
+            observer.watch_program(&first),
+            Some(Event::Connection {
+                verdict: Verdict::Refused,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -748,13 +751,6 @@ mod tests {
             observer.watch_uplink(&foreign),
             Some(Event::Unexpected { .. })
         ));
-        let incoming = ethernet(
-            [2; 6],
-            UP,
-            0x0800,
-            &ip4(v4("10.20.0.5"), v4("100.64.0.2"), 6, &tcp(80, 1, 0x12)),
-        );
-        assert!(observer.watch_uplink(&incoming).is_none());
         assert_eq!(observer.counts().unexpected_on_uplink, 2);
     }
 

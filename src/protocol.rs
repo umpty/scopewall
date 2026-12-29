@@ -80,6 +80,8 @@ pub struct WallFinal {
     pub other_groups: u64,
     pub violations: Vec<Target>,
     pub rate_dropped: Option<u64>,
+    pub invalid_dropped: Option<u64>,
+    pub watch_dropped: Option<u64>,
     pub names: Vec<(String, String, u64)>,
     pub closed_by_the_wall: bool,
 }
@@ -128,7 +130,7 @@ pub enum ToJail {
 #[serde(tag = "msg", rename_all = "snake_case")]
 pub enum FromJail {
     Ready,
-    Configured,
+    Configured { caveats: Vec<String> },
     SelftestSent,
     Started { init_pid: i32 },
     Exited { code: i32 },

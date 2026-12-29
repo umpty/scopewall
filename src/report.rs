@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use crate::flows::{Counts, Target, Verdict, refused_by_target};
 use crate::proof::Proof;
 use crate::protocol::{GroupWire, WallFinal};
-use crate::scope::{Decision, Policy, Resolved, Scope};
+use crate::ranges::Family;
+use crate::scope::{Decision, Entry, Policy, Resolved, Scope};
 use crate::text::clean;
 
 /// `1 name`, `2 names`.
@@ -59,6 +60,74 @@ pub fn reason_text(decision: &Decision) -> String {
     }
 }
 
+/// Things that went differently from what the program or its user may expect, and that the screen must say.
+#[must_use]
+pub fn notes(data: &WallFinal) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(dropped) = data.invalid_dropped
+        && dropped > 0
+    {
+        notes.push(format!(
+            "{} of kinds the wall cannot carry were dropped (packets outside any connection, such as FIN, NULL and Xmas scans): the answers of such a scan are not real",
+            counted(usize::try_from(dropped).unwrap_or(usize::MAX), "packet", "packets")
+        ));
+    }
+    if data.counts.left_the_wall > 0 && data.counts.answers_from_host == 0 {
+        notes.push(format!(
+            "no answer came back at all for the {} that left: if answers were expected, a firewall on this machine may be dropping forwarded packets",
+            counted(usize::try_from(data.counts.left_the_wall).unwrap_or(usize::MAX), "packet", "packets")
+        ));
+    }
+    notes
+}
+
+/// What the wall understood of the list, in a few lines, before the program starts.
+#[must_use]
+pub fn understood(scope: &Scope, resolved: &Resolved, policy: &Policy) -> Vec<String> {
+    let describe = |entries: &[Entry], names: &BTreeMap<String, Vec<std::net::IpAddr>>| {
+        let mut parts: Vec<String> = entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Net { text, .. } => clean(text),
+                Entry::Name(name) => {
+                    let addresses: Vec<String> = names
+                        .get(name)
+                        .into_iter()
+                        .flatten()
+                        .map(ToString::to_string)
+                        .collect();
+                    format!("{} = {}", clean(name), addresses.join(" "))
+                }
+            })
+            .collect();
+        let extra = parts.len().saturating_sub(6);
+        parts.truncate(6);
+        let more = if extra > 0 {
+            format!(", and {extra} more")
+        } else {
+            String::new()
+        };
+        format!("{}{more}", parts.join(", "))
+    };
+    let mut lines = vec![format!(
+        "allowed: {}",
+        describe(&scope.allow, &resolved.allow)
+    )];
+    if !scope.deny.is_empty() {
+        lines.push(format!(
+            "excluded: {}",
+            describe(&scope.deny, &resolved.deny)
+        ));
+    }
+    let routes =
+        policy.allowed().prefix_count(Family::V4) + policy.allowed().prefix_count(Family::V6);
+    lines.push(format!(
+        "reachable: {} once the excluded addresses are cut out",
+        counted(routes, "route", "routes")
+    ));
+    lines
+}
+
 /// `refused 41 connections: 203.0.113.9:443 (38), 1.1.1.1:53 (3)`
 #[must_use]
 pub fn refused_line(data: Option<&WallFinal>) -> String {
@@ -105,7 +174,7 @@ pub fn refused_line(data: Option<&WallFinal>) -> String {
 pub fn proof_text(proof: &Proof, counts: &Counts) -> String {
     match proof {
         Proof::Inside => format!(
-            "stayed inside: yes, watched from before the start to after the end ({} packets left, all to addresses on the list)",
+            "stayed inside: yes, as far as the own network of the program goes, watched from before the start to after the end ({} packets left, all to addresses on the list)",
             counts.left_the_wall
         ),
         Proof::GotOut(count) => format!(
@@ -129,9 +198,13 @@ pub fn exit_code(
     stopped_by_scope: bool,
     got_out: bool,
     program: Option<i32>,
+    record_failed: bool,
 ) -> i32 {
     if *proof != Proof::Inside || stopped_by_scope || got_out {
         return crate::EXIT_NOT_PROVEN;
+    }
+    if record_failed {
+        return crate::EXIT_RECORD_FAILED;
     }
     program.unwrap_or(crate::EXIT_NOT_PROVEN)
 }
@@ -201,6 +274,7 @@ pub struct EndFacts<'a> {
     pub proof: &'a Proof,
     pub counts: &'a Counts,
     pub rate_dropped: Option<u64>,
+    pub invalid_dropped: Option<u64>,
     pub truncated: bool,
     pub time: Timestamp,
 }
@@ -218,6 +292,7 @@ pub fn end_event(facts: &EndFacts<'_>) -> Value {
         "allowed_connections": facts.counts.allowed,
         "refused_connections": facts.counts.refused,
         "rate_dropped": facts.rate_dropped,
+        "invalid_dropped": facts.invalid_dropped,
         "packets_from_program": facts.counts.from_program,
         "packets_left_the_wall": facts.counts.left_the_wall,
         "record_truncated": facts.truncated,
@@ -265,6 +340,8 @@ mod tests {
             other_groups: 0,
             violations: Vec::new(),
             rate_dropped: None,
+            invalid_dropped: None,
+            watch_dropped: None,
             names: Vec::new(),
             closed_by_the_wall: false,
         }
@@ -338,7 +415,7 @@ mod tests {
             ..Counts::default()
         };
         assert!(proof_text(&Proof::Inside, &counts).starts_with(
-            "stayed inside: yes, watched from before the start to after the end (12 packets"
+            "stayed inside: yes, as far as the own network of the program goes, watched from before the start to after the end (12 packets"
         ));
         assert!(proof_text(&Proof::GotOut(2), &counts).starts_with("stayed inside: NO, 2 packets"));
         let text = proof_text(
@@ -350,16 +427,25 @@ mod tests {
 
     #[test]
     fn the_exit_code_of_the_program_only_counts_when_all_is_well() {
-        assert_eq!(exit_code(&Proof::Inside, false, false, Some(7)), 7);
-        assert_eq!(exit_code(&Proof::Inside, false, false, Some(0)), 0);
-        assert_eq!(exit_code(&Proof::Inside, false, false, None), 71);
-        assert_eq!(exit_code(&Proof::Inside, true, false, Some(0)), 71);
-        assert_eq!(exit_code(&Proof::Inside, false, true, Some(0)), 71);
+        assert_eq!(exit_code(&Proof::Inside, false, false, Some(7), false), 7);
+        assert_eq!(exit_code(&Proof::Inside, false, false, Some(0), false), 0);
+        assert_eq!(exit_code(&Proof::Inside, false, false, None, false), 71);
+        assert_eq!(exit_code(&Proof::Inside, true, false, Some(0), false), 71);
+        assert_eq!(exit_code(&Proof::Inside, false, true, Some(0), false), 71);
         assert_eq!(
-            exit_code(&Proof::NotProven(vec![]), false, false, Some(0)),
+            exit_code(&Proof::NotProven(vec![]), false, false, Some(0), false),
             71
         );
-        assert_eq!(exit_code(&Proof::GotOut(1), false, false, Some(0)), 71);
+        assert_eq!(
+            exit_code(&Proof::GotOut(1), false, false, Some(0), false),
+            71
+        );
+        assert_eq!(exit_code(&Proof::Inside, false, false, Some(0), true), 72);
+        assert_eq!(exit_code(&Proof::Inside, false, false, Some(9), true), 72);
+        assert_eq!(
+            exit_code(&Proof::GotOut(1), false, false, Some(0), true),
+            71
+        );
     }
 
     #[test]
@@ -390,6 +476,7 @@ mod tests {
             proof: &Proof::NotProven(vec!["x".to_owned()]),
             counts: &counts,
             rate_dropped: Some(2),
+            invalid_dropped: None,
             truncated: false,
             time: now,
         });

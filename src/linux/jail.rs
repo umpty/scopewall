@@ -11,8 +11,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use std::os::fd::{AsRawFd, OwnedFd};
+
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
+use rustix::io::{FdFlags, fcntl_setfd};
+use rustix::pipe::{PipeFlags, pipe_with};
 use rustix::process::{Pid, Signal, getppid, kill_process, set_parent_process_death_signal};
 
 use crate::addrplan::Plan;
@@ -22,7 +26,8 @@ use crate::linux::tools::Tools;
 use crate::netscript;
 use crate::protocol::{FromJail, JailConfig, ToJail};
 
-const MAX_SOCKET_SCAN: usize = 20_000;
+const MAX_SOCKET_SCAN: usize = 300_000;
+const MAX_SOCKET_DEPTH: usize = 8;
 const SIGKILL_AFTER: Duration = Duration::from_secs(5);
 
 pub fn main(arguments: &[OsString]) -> i32 {
@@ -72,6 +77,8 @@ struct Jail<'a> {
     program: &'a [OsString],
     child: Option<Child>,
     asked_to_stop: Option<Instant>,
+    tie: Option<(OwnedFd, OwnedFd)>,
+    caveats: Vec<String>,
 }
 
 fn run(control: super::control::Control, program: &[OsString]) -> Result<i32, Error> {
@@ -145,6 +152,8 @@ impl<'a> Jail<'a> {
             program,
             child: None,
             asked_to_stop: None,
+            tie: None,
+            caveats: Vec::new(),
         })
     }
 
@@ -196,8 +205,13 @@ impl<'a> Jail<'a> {
     fn handle(&mut self, message: ToJail) -> Result<(), Error> {
         match message {
             ToJail::Net { plan } => {
-                configure(&self.tools, &plan, &self.config)?;
-                send(&mut self.writer, &FromJail::Configured);
+                self.caveats = configure(&self.tools, &plan, &self.config)?;
+                send(
+                    &mut self.writer,
+                    &FromJail::Configured {
+                        caveats: self.caveats.clone(),
+                    },
+                );
             }
             ToJail::SelftestSend { v4, v6 } => {
                 probes(v4, v6);
@@ -210,7 +224,14 @@ impl<'a> Jail<'a> {
                         error.into(),
                     )
                 })?;
-                let started = start(&self.config, self.program)?;
+                let (read, write) = pipe_with(PipeFlags::CLOEXEC).map_err(|error| {
+                    Error::io("could not tie the program to the jail", error.into())
+                })?;
+                fcntl_setfd(&read, FdFlags::empty()).map_err(|error| {
+                    Error::io("could not tie the program to the jail", error.into())
+                })?;
+                let started = start(&self.config, self.program, read.as_raw_fd())?;
+                self.tie = Some((read, write));
                 send(
                     &mut self.writer,
                     &FromJail::Started {
@@ -272,7 +293,7 @@ fn probes(v4: Ipv4Addr, v6: Option<Ipv6Addr>) {
     }
 }
 
-fn configure(tools: &Tools, plan: &Plan, config: &JailConfig) -> Result<(), Error> {
+fn configure(tools: &Tools, plan: &Plan, config: &JailConfig) -> Result<Vec<String>, Error> {
     if plan.v6.is_some() {
         for scope in ["all", "default"] {
             for key in [
@@ -284,7 +305,7 @@ fn configure(tools: &Tools, plan: &Plan, config: &JailConfig) -> Result<(), Erro
                 sysctl_set(&format!("net/ipv6/conf/{scope}/{key}"), "0")?;
             }
         }
-    } else {
+    } else if Path::new("/proc/sys/net/ipv6/conf/all").exists() {
         for scope in ["all", "default"] {
             sysctl_set(&format!("net/ipv6/conf/{scope}/disable_ipv6"), "1")?;
         }
@@ -295,43 +316,14 @@ fn configure(tools: &Tools, plan: &Plan, config: &JailConfig) -> Result<(), Erro
     make_view(config)
 }
 
-/// The program must see the loopback and one working interface. The idle tunnel devices that the kernel
-/// makes in every namespace may be there, as long as they are down and without addresses.
 fn check_interfaces(tools: &Tools) -> Result<(), Error> {
     let text = tools.ip(&["-j", "addr", "show"])?;
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|_| Error::Setup("the interfaces of the jail cannot be read".to_owned()))?;
-    let mut up = Vec::new();
-    for link in value.as_array().into_iter().flatten() {
-        let name = link
-            .get("ifname")
-            .and_then(|name| name.as_str())
-            .unwrap_or("?");
-        let is_up = link
-            .get("flags")
-            .and_then(|flags| flags.as_array())
-            .is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some("UP")));
-        let addresses = link
-            .get("addr_info")
-            .and_then(|list| list.as_array())
-            .map_or(0, Vec::len);
-        if name != "lo" && name != "eth0" && (is_up || addresses > 0) {
-            return Err(Error::Setup(format!(
-                "the jail has an active interface that it should not have: {}",
-                crate::text::clean(name)
-            )));
-        }
-        if is_up && name != "lo" {
-            up.push(name.to_owned());
-        }
-    }
-    if up != ["eth0"] {
-        return Err(Error::Setup("the jail has no working interface".to_owned()));
-    }
-    Ok(())
+    netscript::check_interfaces(&text).map_err(Error::Setup)
 }
 
-fn make_view(config: &JailConfig) -> Result<(), Error> {
+fn make_view(config: &JailConfig) -> Result<Vec<String>, Error> {
+    let here = std::env::current_dir()
+        .map_err(|error| Error::io("could not find the current directory", error))?;
     let resolv_target = resolv_conf_target();
     let tmpfs_flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
     mount(
@@ -354,14 +346,57 @@ fn make_view(config: &JailConfig) -> Result<(), Error> {
         .map_err(|error| Error::io("could not hide /var/run", error.into()))?;
     }
     install_resolv_conf(&resolv_target, config)?;
-    let mut hidden = 0usize;
-    for root in ["/tmp", "/var/tmp"] {
-        hide_sockets(Path::new(root), 0, &mut hidden, &mut 0usize);
-    }
     for path in &config.hide {
         hide_path(Path::new(path))?;
     }
-    Ok(())
+    for root in ["/tmp", "/var/tmp"] {
+        let path = Path::new(root);
+        if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+            mount(
+                Some("tmpfs"),
+                path,
+                Some("tmpfs"),
+                tmpfs_flags,
+                Some("mode=1777,size=256m"),
+            )
+            .map_err(|error| {
+                Error::io(
+                    format!("could not give the program its own {root}"),
+                    error.into(),
+                )
+            })?;
+        }
+    }
+    let mut caveats = Vec::new();
+    let home = config
+        .user
+        .as_ref()
+        .map_or_else(|| "/root".to_owned(), |user| user.home.clone());
+    for root in ["/dev/shm", home.as_str()] {
+        let mut scan = Scan::default();
+        hide_sockets(Path::new(root), 0, &mut scan);
+        if scan.failed > 0 {
+            caveats.push(format!(
+                "{} socket{} in {} could not be covered",
+                scan.failed,
+                if scan.failed == 1 { "" } else { "s" },
+                crate::text::clean(root)
+            ));
+        }
+        if scan.incomplete {
+            caveats.push(format!(
+                "{} is too large or too deep to be searched for sockets completely",
+                crate::text::clean(root)
+            ));
+        }
+    }
+    std::env::set_current_dir(&here).map_err(|_| {
+        Error::Setup(format!(
+            "the current directory {} lies in a place that is hidden from the program: start it from another directory",
+            crate::text::clean(&here.display().to_string())
+        ))
+    })?;
+    Ok(caveats)
 }
 
 fn resolv_conf_target() -> PathBuf {
@@ -417,16 +452,25 @@ fn install_resolv_conf(target: &Path, config: &JailConfig) -> Result<(), Error> 
     Ok(())
 }
 
-fn hide_sockets(directory: &Path, depth: usize, hidden: &mut usize, seen: &mut usize) {
-    if depth > 4 {
+#[derive(Default)]
+struct Scan {
+    seen: usize,
+    failed: usize,
+    incomplete: bool,
+}
+
+fn hide_sockets(directory: &Path, depth: usize, scan: &mut Scan) {
+    if depth > MAX_SOCKET_DEPTH {
+        scan.incomplete = true;
         return;
     }
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
-        *seen += 1;
-        if *seen > MAX_SOCKET_SCAN {
+        scan.seen += 1;
+        if scan.seen > MAX_SOCKET_SCAN {
+            scan.incomplete = true;
             return;
         }
         let path = entry.path();
@@ -441,12 +485,12 @@ fn hide_sockets(directory: &Path, depth: usize, hidden: &mut usize, seen: &mut u
                 MsFlags::MS_BIND,
                 None::<&str>,
             )
-            .is_ok()
+            .is_err()
             {
-                *hidden += 1;
+                scan.failed += 1;
             }
         } else if kind.is_dir() {
-            hide_sockets(&path, depth + 1, hidden, seen);
+            hide_sockets(&path, depth + 1, scan);
         }
     }
 }
@@ -489,11 +533,16 @@ fn hide_path(path: &Path) -> Result<(), Error> {
     })
 }
 
-fn start(config: &JailConfig, program: &[OsString]) -> Result<Child, Error> {
+fn start(config: &JailConfig, program: &[OsString], tie: i32) -> Result<Child, Error> {
     let user = serde_json::to_string(&config.user)
         .map_err(|_| Error::Setup("the user of the program cannot be written".to_owned()))?;
     let mut command = Command::new("/proc/self/exe");
-    command.arg("__init").arg(user).arg("--").args(program);
+    command
+        .arg("__init")
+        .arg(user)
+        .arg(tie.to_string())
+        .arg("--")
+        .args(program);
     command
         .spawn()
         .map_err(|error| Error::io("could not start the program", error))

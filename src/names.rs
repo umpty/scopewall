@@ -13,9 +13,16 @@ type Answer = (bool, String, Result<Vec<IpAddr>, String>);
 
 pub type Lookup<'a> = &'a (dyn Fn(&str) -> Result<Vec<IpAddr>, String> + Sync);
 
+pub struct Resolution {
+    pub resolved: Resolved,
+    pub warnings: Vec<String>,
+    pub refusals: Vec<String>,
+}
+
 /// Looks up every name of the scope once. These answers are the only ones the program ever gets.
+/// A name that has no answer cannot be understood, so it is a refusal, on either list.
 #[must_use]
-pub fn resolve(scope: &Scope, lookup: Lookup<'_>) -> (Resolved, Vec<String>) {
+pub fn resolve(scope: &Scope, lookup: Lookup<'_>) -> Resolution {
     let mut wanted: Vec<(bool, String)> = Vec::new();
     for (is_allow, list) in [(true, &scope.allow), (false, &scope.deny)] {
         for entry in list {
@@ -40,15 +47,23 @@ pub fn resolve(scope: &Scope, lookup: Lookup<'_>) -> (Resolved, Vec<String>) {
     }
     let mut resolved = Resolved::default();
     let mut warnings = Vec::new();
+    let mut refusals = Vec::new();
     let mut answers = answers.into_inner().unwrap_or_default();
     answers.sort_by(|a, b| a.1.cmp(&b.1));
     for (is_allow, name, found) in answers {
         let shown = clean(&name);
         match found {
-            Err(problem) => warnings.push(format!(
-                "the name {shown} has no address ({}), so nothing is reachable through it",
-                clean(&problem)
-            )),
+            Err(problem) => {
+                let list = if is_allow { "allow" } else { "deny" };
+                let at = scope
+                    .lines
+                    .get(&(is_allow, name.clone()))
+                    .map_or_else(String::new, |line| format!("line {line}: "));
+                refusals.push(format!(
+                    "{at}the name {shown} on {list} cannot be understood ({}): nothing is started",
+                    clean(&problem)
+                ));
+            }
             Ok(addresses) => {
                 let mut kept = Vec::new();
                 for address in addresses {
@@ -71,7 +86,11 @@ pub fn resolve(scope: &Scope, lookup: Lookup<'_>) -> (Resolved, Vec<String>) {
             }
         }
     }
-    (resolved, warnings)
+    Resolution {
+        resolved,
+        warnings,
+        refusals,
+    }
 }
 
 /// The answers the resolver of the wall gives: for each name on the list only the addresses that are reachable.
@@ -138,16 +157,19 @@ deny = ["10.20.0.7", "admin.acme.example"]
     #[test]
     fn names_are_pinned_once_and_cleaned() {
         let scope = Scope::parse(FILE).unwrap();
-        let (resolved, warnings) = resolve(&scope, &lookup);
+        let Resolution {
+            resolved, warnings, ..
+        } = resolve(&scope, &lookup);
         assert_eq!(resolved.allow["shop.acme.example"].len(), 2);
         assert_eq!(
             resolved.allow["lo.acme.example"],
             vec!["10.20.0.9".parse::<IpAddr>().unwrap()]
         );
+        let refusals = resolve(&scope, &lookup).refusals;
         assert!(
-            warnings
+            refusals
                 .iter()
-                .any(|w| w.contains("gone.acme.example") && w.contains("no address"))
+                .any(|w| w.contains("gone.acme.example") && w.contains("line "))
         );
         assert!(
             warnings
@@ -160,7 +182,7 @@ deny = ["10.20.0.7", "admin.acme.example"]
     #[test]
     fn the_wall_only_gives_addresses_that_can_be_reached() {
         let scope = Scope::parse(FILE).unwrap();
-        let (resolved, _) = resolve(&scope, &lookup);
+        let resolved = resolve(&scope, &lookup).resolved;
         let policy = Policy::new(&scope, &resolved);
         let (map, warnings) = pinned(&resolved, &policy);
         assert_eq!(
@@ -178,10 +200,25 @@ deny = ["10.20.0.7", "admin.acme.example"]
     }
 
     #[test]
+    fn a_denied_name_without_an_answer_is_a_refusal_with_its_line() {
+        let text = FILE.replace("\"admin.acme.example\"", "\"missing.acme.example\"");
+        let scope = Scope::parse(&text).unwrap();
+        let refusals = resolve(&scope, &lookup).refusals;
+        let denied: Vec<&String> = refusals
+            .iter()
+            .filter(|line| line.contains("missing.acme.example"))
+            .collect();
+        assert_eq!(denied.len(), 1);
+        assert!(denied[0].starts_with("line "), "{}", denied[0]);
+        assert!(denied[0].contains("on deny"), "{}", denied[0]);
+    }
+
+    #[test]
     fn a_hostile_name_in_a_warning_is_written_out() {
         let scope = Scope::parse(FILE).unwrap();
-        let (_, warnings) = resolve(&scope, &|_| Err("bad\u{1b}[2J".to_owned()));
-        assert!(warnings.iter().all(|warning| !warning.contains('\u{1b}')));
+        let refusals = resolve(&scope, &|_| Err("bad\u{1b}[2J".to_owned())).refusals;
+        assert_eq!(refusals.len(), 5);
+        assert!(refusals.iter().all(|warning| !warning.contains('\u{1b}')));
     }
 
     #[test]
@@ -198,7 +235,7 @@ deny = ["10.20.0.7", "admin.acme.example"]
             active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             Ok(vec!["10.20.1.1".parse().unwrap()])
         };
-        let (resolved, _) = resolve(&scope, &probe);
+        let resolved = resolve(&scope, &probe).resolved;
         assert_eq!(resolved.allow.len(), 44);
         assert!(peak.load(std::sync::atomic::Ordering::SeqCst) <= PARALLEL);
     }

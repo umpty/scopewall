@@ -16,6 +16,7 @@ pub struct Record {
     path: PathBuf,
     written: u64,
     truncated: bool,
+    failed: bool,
 }
 
 impl Record {
@@ -40,6 +41,7 @@ impl Record {
             path: path.to_owned(),
             written: 0,
             truncated: false,
+            failed: false,
         })
     }
 
@@ -68,6 +70,24 @@ impl Record {
         }
         if self.file.write_all(text.as_bytes()).is_ok() {
             self.written += text.len() as u64;
+        } else {
+            self.failed = true;
+        }
+    }
+
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn over(file: File, path: &Path) -> Record {
+        Record {
+            file,
+            path: path.to_owned(),
+            written: 0,
+            truncated: false,
+            failed: false,
         }
     }
 
@@ -107,6 +127,16 @@ pub fn file_name(scope_name: &str, now: Timestamp, attempt: u32) -> String {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_is_remembered_not_forgotten() {
+        let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let mut record = Record::over(full, Path::new("/dev/full"));
+        assert!(!record.failed());
+        record.line(&serde_json::json!({"event": "x"}), true);
+        assert!(record.failed());
+    }
 
     #[test]
     fn names_come_from_the_scope_and_the_time() {

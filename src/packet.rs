@@ -31,6 +31,7 @@ pub struct Ip {
     pub protocol: u8,
     pub l4: L4,
     pub fragment: bool,
+    pub later: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +102,7 @@ fn ipv4(bytes: &[u8]) -> Option<Ip> {
         protocol,
         l4,
         fragment,
+        later: !first_fragment,
     })
 }
 
@@ -149,6 +151,7 @@ fn ipv6(bytes: &[u8]) -> Option<Ip> {
         protocol: next,
         l4,
         fragment,
+        later: !first_fragment,
     })
 }
 

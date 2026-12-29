@@ -52,6 +52,7 @@ pub struct Scope {
     pub allow: Vec<Entry>,
     pub deny: Vec<Entry>,
     pub rate: Option<u32>,
+    pub lines: BTreeMap<(bool, String), usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,8 +114,9 @@ impl Scope {
                 },
             },
         };
-        let allow = entries_of(&table, "allow", true, &mut problems);
-        let deny = entries_of(&table, "deny", false, &mut problems);
+        let mut lines = BTreeMap::new();
+        let allow = entries_of(&table, "allow", true, text, &mut lines, &mut problems);
+        let deny = entries_of(&table, "deny", false, text, &mut lines, &mut problems);
         if allow.is_empty() && !problems.iter().any(|p| p.starts_with("allow")) {
             problems.push("allow is empty: nothing would be reachable".to_owned());
         }
@@ -133,6 +135,7 @@ impl Scope {
                 allow,
                 deny,
                 rate,
+                lines,
             }),
             _ => Err(vec!["the scope file is incomplete".to_owned()]),
         }
@@ -354,10 +357,31 @@ fn rate_of(table: &toml::Table, problems: &mut Vec<String>) -> Option<u32> {
     }
 }
 
+fn line_of(source: &str, key: &str, entry: &str) -> Option<usize> {
+    let quoted = format!("\"{entry}\"");
+    let mut inside = false;
+    for (index, line) in source.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if !inside && trimmed.starts_with(key) && trimmed[key.len()..].trim_start().starts_with('=')
+        {
+            inside = true;
+        }
+        if inside && line.contains(&quoted) {
+            return Some(index + 1);
+        }
+        if inside && line.contains(']') && !line.contains(&quoted) {
+            inside = false;
+        }
+    }
+    None
+}
+
 fn entries_of(
     table: &toml::Table,
     key: &str,
     is_allow: bool,
+    source: &str,
+    lines: &mut BTreeMap<(bool, String), usize>,
     problems: &mut Vec<String>,
 ) -> Vec<Entry> {
     let mut out = Vec::new();
@@ -383,16 +407,21 @@ fn entries_of(
             problems.push(format!("{key} entry {} must be text", index + 1));
             continue;
         };
+        let line = line_of(source, key, text);
+        let at = line.map_or_else(String::new, |line| format!("line {line}: "));
         match parse_entry(text, is_allow) {
             Ok(entry) => {
                 if out.contains(&entry) {
-                    problems.push(format!("{key} lists {} twice", clean(&entry.label())));
+                    problems.push(format!("{at}{key} lists {} twice", clean(&entry.label())));
                 } else {
+                    if let Some(line) = line {
+                        lines.insert((is_allow, entry.label()), line);
+                    }
                     out.push(entry);
                 }
             }
             Err(problem) => problems.push(format!(
-                "{key} entry {} \"{}\": {problem}",
+                "{at}{key} entry {} \"{}\": {problem}",
                 index + 1,
                 clean(text)
             )),
@@ -535,8 +564,12 @@ fn valid_name(text: &str) -> Result<String, String> {
         }
     }
     let last = labels.last().copied().unwrap_or("");
-    if last.bytes().all(|byte| byte.is_ascii_digit()) || last.starts_with("0x") {
-        return Err("looks like an address but is not written as one (a program may read it as another address)".to_owned());
+    if last
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        return Err("looks like an address or a range of addresses but is not one (a program may read it as another address): write a network such as 10.0.0.0/30, or single addresses".to_owned());
     }
     if name == "localhost" || name.ends_with(".localhost") {
         return Err("is localhost, which inside is not the machine of the host".to_owned());

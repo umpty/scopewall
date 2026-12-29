@@ -108,7 +108,7 @@ case_exit_codes() {
   if [ "$code" != 7 ]; then bad "exit code of the program is passed on" "$first"; else ok "exit code of the program is passed on"; fi
   sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/e2.jsonl -- sh -c 'kill -TERM $$' >/dev/null 2>&1; expect_eq "a program killed by a signal gives 128 plus the number" "$?" "143"
   sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/e3.jsonl -- no-such-program >/dev/null 2>&1; expect_eq "a program that does not exist gives 127" "$?" "127"
-  sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/e4.jsonl -- /etc/passwd >/dev/null 2>&1; expect_eq "a file that is no program gives 127" "$?" "127"
+  sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/e4.jsonl -- /etc/passwd >/dev/null 2>&1; expect_eq "a file that is no program gives 126" "$?" "126"
   expect_eq "stdin and stdout are the program's own" "$(echo hello | sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/e5.jsonl -- cat 2>/dev/null)" "hello"
   expect_eq "a long output passes whole" "$(sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/e6.jsonl -- sh -c 'seq 1 200000' 2>/dev/null | wc -l | tr -d ' ')" "200000"
   expect_eq "stdout stays the program's: messages of scopewall go to stderr" "$(sw run --scope /tmp/lab/common.toml --record /tmp/lab/e7.jsonl -- echo only 2>/dev/null)" "only"
@@ -498,12 +498,12 @@ for port in range(20000, 120000):
 case_hide() {
   echo "== --hide"
   scope_common | write_scope common.toml
-  m sh -c 'mkdir -p /tmp/lab/hidden && echo SECRET > /tmp/lab/hidden/file && echo SECRET2 > /tmp/lab/secret.txt'
+  m sh -c 'mkdir -p /srv/swh/hidden && echo SECRET > /srv/swh/hidden/file && echo SECRET2 > /srv/swh/secret.txt'
   local out code
-  out=$(sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/h1.jsonl --hide /tmp/lab/secret.txt --hide /tmp/lab/hidden -- sh -c 'cat /tmp/lab/secret.txt; ls /tmp/lab/hidden | wc -l' 2>&1); code=$?
+  out=$(sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/h1.jsonl --hide /srv/swh/secret.txt --hide /srv/swh/hidden -- sh -c 'cat /srv/swh/secret.txt; ls /srv/swh/hidden | wc -l' 2>&1); code=$?
   expect_eq "hide: a file and a directory look empty to the program" "$(echo "$out" | tr '\n' ' ')" "0 "
   expect_eq "hide: exit code" "$code" "0"
-  expect_eq "hide: the real file is as it was" "$(m cat /tmp/lab/secret.txt)" "SECRET2"
+  expect_eq "hide: the real file is as it was" "$(m cat /srv/swh/secret.txt)" "SECRET2"
   out=$(sw run --quiet --scope /tmp/lab/common.toml --record /tmp/lab/h2.jsonl --hide /tmp/lab/does-not-exist -- true 2>&1); code=$?
   expect_eq "hide: a path that does not exist stops the start" "$code" "70"
   expect "hide: and says which" bash -c "echo '$out' | grep -q 'cannot hide /tmp/lab/does-not-exist'"
@@ -511,5 +511,10 @@ case_hide() {
 
 case_all() {
   ensure_listeners
-  case_ways_out; case_ways_in; case_denied; case_user; case_exit_codes; case_refusals_before_start; case_no_traces; case_record; case_names; case_until_and_rate; case_wall_dies; case_hide; case_one_family; case_machine_unharmed; case_sudo; case_scale; case_signals_at_start; case_kill_sweep
+  case_ways_out; case_ways_in; case_denied; case_user; case_exit_codes; case_refusals_before_start; case_no_traces; case_record; case_names; case_until_and_rate; case_wall_dies; case_hide; case_one_family; case_machine_unharmed; case_sudo; case_scale; case_signals_at_start; case_kill_sweep; case_review
+}
+
+case_review() {
+  ensure_listeners
+  case_the_list; case_search_domain; case_inherited; case_scans; case_firewall; case_big_packets; case_root_rights; case_denied_name_moves; case_inbound; case_small_things; case_record_full; case_readme; case_kill_at_start
 }

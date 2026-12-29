@@ -37,7 +37,13 @@ listeners_reset() {
   ensure_listeners
   for c in swl-in swl-out; do docker exec "$c" sh -c ': > /heard.log; pkill tcpdump; rm -f /cap.pcap'; done
   local mac; mac=$(machine_mac)
-  for c in swl-in swl-out; do docker exec -d "$c" tcpdump -U -n -i eth0 -w /cap.pcap "ether src $mac and not arp and not (icmp6 and ip6[40] >= 130 and ip6[40] <= 143)"; done
+  local c hosts address
+  for c in swl-in swl-out; do
+    if [ "$c" = swl-in ]; then hosts="$IN4 $IN6"; else hosts="$OUT4 $OUT6"; fi
+    local to=""
+    for address in $hosts; do to="${to:+$to or }dst host $address"; done
+    docker exec -d "$c" tcpdump -U -n -i eth0 -w /cap.pcap "ether src $mac and not arp and ($to)"
+  done
   sleep 1
 }
 heard() { docker exec "$1" cat /heard.log 2>/dev/null; }
@@ -82,7 +88,10 @@ expect_clean() {
   done
 }
 
+has_all() { local text=$1 pattern; shift; for pattern in "$@"; do printf '%s\n' "$text" | grep -q -- "$pattern" || return 1; done; }
+has_none() { local text=$1 pattern; shift; for pattern in "$@"; do ! printf '%s\n' "$text" | grep -q -- "$pattern" || return 1; done; }
+
 summary() { echo; echo "$PASSED passed, $FAILED failed"; [ "$FAILED" -eq 0 ]; }
 
-export -f ensure_listeners lab_dns real_dns m msh sw swuser write_scope ok bad expect expect_eq expect_same expect_clean heard captured captured_lines snapshot leftover_processes machine_mac
+export -f has_all has_none ensure_listeners lab_dns real_dns m msh sw swuser write_scope ok bad expect expect_eq expect_same expect_clean heard captured captured_lines snapshot leftover_processes machine_mac
 export MACHINE WORK BIN IN4 OUT4 IN6 OUT6
