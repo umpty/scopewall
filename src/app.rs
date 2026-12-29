@@ -105,8 +105,9 @@ pub fn execute(arguments: Vec<OsString>) -> ExitCode {
         } => check_command(&scope, at.as_deref(), resolve, json, &address),
         Command::Completions { shell } => {
             let mut command = Cli::command();
-            clap_complete::generate(shell, &mut command, "scopewall", &mut io::stdout().lock());
-            Ok(0)
+            let mut out = Vec::new();
+            clap_complete::generate(shell, &mut command, "scopewall", &mut out);
+            write_out(&out).map(|()| 0)
         }
         Command::Man => {
             let mut out = Vec::new();
