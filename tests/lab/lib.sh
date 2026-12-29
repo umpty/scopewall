@@ -52,7 +52,8 @@ captured_lines() { sleep 0.5; docker exec "$1" tcpdump -nr /cap.pcap 2>/dev/null
 
 # a snapshot of everything that scopewall could leave behind on the machine
 snapshot() {
-  m sh -c '
+  local all
+  all=$(m sh -c '
     echo "--- links"; ip -d link show | grep -v "link/ether\|promiscuity\|minmtu\|numtxqueues\|gso_\|tso_\|gro_\|parentbus\|parentdev" | sed "s/@if[0-9]*//"
     echo "--- addr"; ip addr show | grep -E "inet" | sed "s/ scope.*//"
     echo "--- routes4"; ip -4 route show table all | sort
@@ -64,7 +65,8 @@ snapshot() {
     echo "--- mounts"; sed "s/ [^ ]* [^ ]* [^ ]* [0-9] [0-9]$//" /proc/mounts | sort
     echo "--- files"; ls -A /run 2>/dev/null | sort; ls -A /tmp | grep -v "^lab$\|^\.\|agent\|resolv\|^cargo" | sort
     echo "--- neighbours"; ip neigh show | grep -v "^fe80" | sed "s/ .*//" | sort
-  '
+  ')
+  if [ -n "${SNAP_NO_NEIGH:-}" ]; then printf '%s\n' "$all" | sed '/^--- neighbours/,$d'; else printf '%s\n' "$all"; fi
 }
 
 leftover_processes() {

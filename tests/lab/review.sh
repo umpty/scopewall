@@ -270,6 +270,8 @@ case_readme() {
   field hosts | docker exec -i "$MACHINE" sh -c 'cat > /home/tester/readme/hosts.txt'
   m sh -c 'chown -R tester /home/tester/readme; chmod 644 /home/tester/readme/*'
   listeners_reset
+  m sh -c 'ip netns add swwarm && ip netns del swwarm'
+  export SNAP_NO_NEIGH=1
   local base; base=$(snapshot)
   local got expected
   got=$(m su tester -s /bin/sh -c "cd /home/tester/readme && $run" 2>&1)
@@ -295,6 +297,7 @@ case_readme() {
   expect_eq "readme: without the first line the same switch loses the route (this is what the first line is for)" "$(ra_default swrb)" ""
   m sh -c 'ip netns del swrb; ip link del swrb1 2>/dev/null; true'
   expect_clean "readme: the test networks are gone" "$base"
+  unset SNAP_NO_NEIGH
 }
 
 case_record_full() {
