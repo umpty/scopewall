@@ -157,7 +157,7 @@ A file with a mistake is refused with every mistake listed, and the exit code is
 - A program that ends while its children still run takes them with it: when the program ends, the run is over.
 - A Ctrl-C in a terminal reaches the program more than once, and a program that uses Ctrl-C for itself is ended after 8 seconds.
 - The program sees the link names of the machine in `/sys/class/net`, not its own.
-- A 32-bit program on a 64-bit machine is not supported: the filter on sockets knows one kind of processor (not tried).
+- A 32-bit program on a 64-bit machine is not supported: the filter on sockets knows one kind of processor.
 - A program that goes to the background ends with the run; one line says how many processes were ended.
 - Only the kinds of sockets that belong to a network are allowed: IPv4, IPv6, raw packets, local sockets and the kernel's own. Sockets that are not scoped to a network (vsock, bluetooth and the like) and `io_uring` are refused.
 - Addresses of cloud providers are not recognised. Ask first when a range is theirs.
