@@ -27,44 +27,49 @@ scopewall never changes that setting itself. Without it the program is not start
 
 ## Usage
 
-Write down what was agreed, in a file that only you can change:
+Write down what was agreed, in a file that only you can change (`acme.toml`):
 
 ```toml
 name = "Acme 2026"
 agreed_by = "J. Janssen, 2026-12-20"
-until = 2027-01-31T18:00:00+01:00
+until = 2037-01-31T18:00:00+01:00
 hours = "18:00-06:00"
 timezone = "Europe/Amsterdam"
-allow = ["10.20.0.0/16", "shop.acme.example"]
-deny = ["10.20.0.7"]
+allow = ["10.77.7.8/29", "shop.acme.example"]
+deny = ["10.77.7.13"]
 rate = 100
 ```
 
-Run any program inside it:
+Run any program inside it. `hosts.txt` has five addresses: three in the range, one denied, and two outside:
 
 ```sh
-sudo scopewall run --scope acme.toml -- nmap -sS --privileged -iL hosts.txt
+sudo scopewall run --scope acme.toml -- nmap -sS --privileged -n -Pn -p 8000 -oG - -iL hosts.txt
 ```
 
 ```
-scope "Acme 2026": 1 ranges, 1 names, not 10.20.0.7, until 2027-01-31 18:00+01:00
-wall: on and tested (4 probes refused, none left); 1 names pinned; the program runs as paul
-...the output of the program...
-refused 41 connections: 203.0.113.9:443 (38), 1.1.1.1:53 (3)
-stayed inside: yes, watched from before the start to after the end (214 packets left, all to addresses on the list)
-record: acme-2026-20261225-1402.jsonl
+scope "Acme 2026": 1 range, 1 name, not 10.77.7.13, until 2037-01-31 18:00+01:00
+wall: on and tested (2 probes refused, none left); 1 name pinned; the program runs as tester
+rate: at most 100 new connections a second, and a tenth of that more at once
+Host: 10.77.7.11 ()	Ports: 8000/open/tcp//http-alt///
+Host: 10.77.7.12 ()	Ports: 8000/open/tcp//http-alt///
+Host: 10.77.7.13 ()	Ports: 8000/filtered/tcp//http-alt///
+Host: 10.77.7.21 ()	Ports: 8000/filtered/tcp//http-alt///
+Host: 10.77.7.22 ()	Ports: 8000/filtered/tcp//http-alt///
+refused 5 connections: 10.77.7.21:8000 (2), 10.77.7.22:8000 (2), 10.77.7.13:8000 (1)
+stayed inside: yes, watched from before the start to after the end (4 packets left, all to addresses on the list)
+record: acme-2026-20261229-0034.jsonl
 ```
 
-The messages of scopewall go to stderr. The program has stdin, stdout and stderr as they are.
+The scan sent its probes to all five addresses. The three that were not allowed never left the machine, and nmap reports them as filtered, as it would for a firewall. The last three lines are the proof: what was refused, what the watch saw, and the record. The messages of scopewall go to stderr. The program has stdin, stdout and stderr as they are.
 
 Ask whether an address or a name is inside, with the reason. This needs no root and no network:
 
 ```sh
-scopewall check --scope acme.toml 10.20.0.7
+scopewall check --scope acme.toml 10.77.7.13
 ```
 
 ```
-no: 10.20.0.7: denied by 10.20.0.7, which wins over 10.20.0.0/16
+no: 10.77.7.13: denied by 10.77.7.13, which wins over 10.77.7.8/29
 ```
 
 `--at 2027-01-10T23:00:00+01:00` judges at another moment, `--resolve` looks the names up now, `--json` writes one object. `scopewall help run` and `scopewall help check` describe every option.
@@ -78,7 +83,7 @@ no: 10.20.0.7: denied by 10.20.0.7, which wins over 10.20.0.0/16
 | `hours`, `timezone` | Optional, together. A daily window in local time, which may cross midnight. The clocks that go forward or back are followed. |
 | `allow` | Required. Networks (`10.20.0.0/16`), addresses, names. Not wider than /8 for IPv4 and /32 for IPv6. Never loopback, link-local, multicast or the unspecified address. Names are plain ASCII, with no wildcards. |
 | `deny` | Optional. Wins over `allow`, also for the addresses of names. |
-| `rate` | Optional. At most this many new connections a second. Over it, the first packet of a connection is dropped. |
+| `rate` | Optional. At most this many new connections a second, and a tenth of that more at once. Over it, the first packet of a connection is dropped. |
 
 A file with a mistake is refused with every mistake listed, and the exit code is 3. A file that others can write to is refused too. There is no option to switch the wall off, to widen the scope or to run without one.
 

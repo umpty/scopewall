@@ -259,15 +259,17 @@ fn launch(prepared: &Prepared<'_>, say: &Say, record: &mut Record) -> Result<i32
     let scope = &prepared.scope;
     say.line(&report::header(scope));
     say.line(&format!(
-        "wall: on and tested ({detail}); {} names pinned; the program runs {}",
-        prepared.pinned.len(),
+        "wall: on and tested ({detail}); {} pinned; the program runs {}",
+        report::counted(prepared.pinned.len(), "name", "names"),
         prepared.user.as_ref().map_or(
             "as root with only the right to send raw packets".to_owned(),
             |user| format!("as {}", clean(&user.name))
         )
     ));
     if let Some(rate) = scope.rate {
-        say.line(&format!("rate: at most {rate} new connections a second"));
+        say.line(&format!(
+            "rate: at most {rate} new connections a second, and a tenth of that more at once"
+        ));
     }
     record.line(
         &json!({"event": "ready", "time": stamp(), "selftest": detail}),

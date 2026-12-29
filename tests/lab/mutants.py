@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # name, cases that must notice it, and the edits: (file, regular expression, replacement)
 CHANGES = [
     ("rules accept by default", ["ways_in"], [("src/nftscript.rs", r"type filter hook forward priority 0; policy drop;", "type filter hook forward priority 0; policy accept;")]),
-    ("the rate rule is gone", ["until_and_rate"], [("src/nftscript.rs", r"ct state new limit rate over \{rate\}/second burst 1 packets", "ct state new limit rate over 1000000/second burst 1 packets")]),
+    ("the rate rule is gone", ["until_and_rate"], [("src/nftscript.rs", r"ct state new limit rate over \{rate\}/second burst \{burst\} packets", "ct state new limit rate over 1000000/second burst {burst} packets")]),
     (
         "rights are not lowered",
         ["ways_out"],

@@ -32,7 +32,7 @@ fn an_address_outside_says_no_and_exits_one() {
     assert_eq!(code, 1);
     assert!(
         out.starts_with(
-            "no: 203.0.113.9: not in any range (1 names are not looked up without --resolve)"
+            "no: 203.0.113.9: not in any range (1 name is not looked up without --resolve)"
         ),
         "{out}"
     );

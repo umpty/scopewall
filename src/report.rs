@@ -9,6 +9,12 @@ use crate::protocol::{GroupWire, WallFinal};
 use crate::scope::{Decision, Policy, Resolved, Scope};
 use crate::text::clean;
 
+/// `1 name`, `2 names`.
+#[must_use]
+pub fn counted(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
 /// The first line of a run: what was agreed, in the words of the file.
 #[must_use]
 pub fn header(scope: &Scope) -> String {
@@ -35,8 +41,10 @@ pub fn header(scope: &Scope) -> String {
         )
     };
     format!(
-        "scope \"{}\": {ranges} ranges, {names} names{not}, until {}",
+        "scope \"{}\": {}, {}{not}, until {}",
         clean(&scope.name),
+        counted(ranges, "range", "ranges"),
+        counted(names, "name", "names"),
         scope.until_text
     )
 }
@@ -267,6 +275,22 @@ mod tests {
         assert_eq!(
             header(&scope()),
             "scope \"Acme \"2026\"\": 2 ranges, 2 names, not 10.20.0.7, 10.20.0.8, 10.20.0.9 and 2 more, until 2027-01-31 18:00+01:00"
+        );
+    }
+
+    #[test]
+    fn counts_agree_with_their_noun() {
+        assert_eq!(counted(0, "name", "names"), "0 names");
+        assert_eq!(counted(1, "name", "names"), "1 name");
+        assert_eq!(counted(2, "name", "names"), "2 names");
+    }
+
+    #[test]
+    fn one_range_and_one_name_are_written_in_the_singular() {
+        let scope = Scope::parse("name = \"x\"\nagreed_by = \"y\"\nuntil = 2027-01-31T18:00:00+01:00\nallow = [\"10.20.0.0/16\", \"a.example\"]\n").unwrap();
+        assert_eq!(
+            header(&scope),
+            "scope \"x\": 1 range, 1 name, until 2027-01-31 18:00+01:00"
         );
     }
 

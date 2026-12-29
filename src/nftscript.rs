@@ -125,9 +125,10 @@ fn forward_family(out: &mut String, family: &str, program: &str, set: &str, rate
         "    iifname \"{INNER}\" oifname \"{UPLINK}\" {family} saddr {program} {family} daddr @{set}"
     );
     if let Some(rate) = rate {
+        let burst = rate.div_ceil(10).max(1);
         let _ = writeln!(
             out,
-            "{head} ct state new limit rate over {rate}/second burst 1 packets counter name \"{COUNTER_RATE}\" drop"
+            "{head} ct state new limit rate over {rate}/second burst {burst} packets counter name \"{COUNTER_RATE}\" drop"
         );
     }
     let _ = writeln!(out, "{head} accept");
@@ -182,6 +183,13 @@ mod tests {
 
     #[test]
     fn rate_limits_new_connections_before_they_are_accepted() {
+        assert!(
+            ruleset(&rules(Some(100), false))
+                .contains("limit rate over 100/second burst 10 packets")
+        );
+        assert!(
+            ruleset(&rules(Some(5), false)).contains("limit rate over 5/second burst 1 packets")
+        );
         let text = ruleset(&rules(Some(100), true));
         let limit = text.find("limit rate over 100/second").unwrap();
         let accept = text.find("ip daddr @allow4 accept").unwrap();

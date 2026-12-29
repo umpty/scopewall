@@ -74,7 +74,14 @@ fn address_answer(scope: &Scope, address: IpAddr, resolved: &Resolved) -> (bool,
             if names > 0 && resolved.allow.is_empty() {
                 (
                     false,
-                    format!("not in any range ({names} names are not looked up without --resolve)"),
+                    format!(
+                        "not in any range ({} not looked up without --resolve)",
+                        if names == 1 {
+                            "1 name is".to_owned()
+                        } else {
+                            format!("{names} names are")
+                        }
+                    ),
                 )
             } else {
                 (false, "not on the list".to_owned())
