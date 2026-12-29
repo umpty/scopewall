@@ -15,8 +15,10 @@ const AFTER_HELP: &str = "\
 Exit codes of run: the exit code of the program when it ended by itself and it was proven that it
 stayed inside; 70 when the wall could not be put on and the program was not started; 71 when the
 program ran but was stopped by the scope, or got out, or it could not be proven that it stayed
-inside; 127 when the program does not exist; 2 for wrong usage.
-Exit codes of check: 0 inside, 1 outside, 3 when the file or the address cannot be read, 2 for wrong usage.
+inside; 72 when the record could not be written completely; 127 when the program does not exist;
+2 for wrong usage.
+Exit codes of check: 0 inside, 1 outside, 4 inside but not certain, 3 when the file or the address
+cannot be read, 2 for wrong usage.
 
 Example:
   sudo scopewall run --scope acme.toml -- nmap -sS --privileged -iL hosts.txt
@@ -45,6 +47,9 @@ enum Command {
         /// Print only what went wrong
         #[arg(long, short)]
         quiet: bool,
+        /// When started as root without sudo, keep the program root; without this it runs as nobody
+        #[arg(long)]
+        as_root: bool,
         /// The program and its arguments
         #[arg(last = true, required = true, value_name = "PROGRAM")]
         program: Vec<OsString>,
@@ -94,8 +99,9 @@ pub fn execute(arguments: Vec<OsString>) -> ExitCode {
             record,
             hide,
             quiet,
+            as_root,
             program,
-        } => run(scope, record, hide, quiet, program),
+        } => run(scope, record, hide, quiet, as_root, program),
         Command::Check {
             scope,
             at,
@@ -124,6 +130,7 @@ pub fn execute(arguments: Vec<OsString>) -> ExitCode {
                 Error::Usage(_) => (error.to_string(), 2),
                 Error::Scope(_) => (error.to_string(), 3),
                 Error::Program(_) => (error.to_string(), 127),
+                Error::NotRunnable(_) => (error.to_string(), 126),
                 Error::Setup(_) | Error::Io { .. } => (error.to_string(), 70),
             };
             let _ = writeln!(io::stderr(), "scopewall: {text}");
@@ -147,6 +154,7 @@ fn run(
     record: Option<PathBuf>,
     hide: Vec<String>,
     quiet: bool,
+    as_root: bool,
     program: Vec<OsString>,
 ) -> Result<i32, Error> {
     crate::linux::orchestrate::run(&crate::linux::orchestrate::RunOptions {
@@ -154,6 +162,7 @@ fn run(
         record,
         hide,
         quiet,
+        as_root,
         program,
     })
 }
@@ -163,6 +172,7 @@ fn run(
     _: PathBuf,
     _: Option<PathBuf>,
     _: Vec<String>,
+    _: bool,
     _: bool,
     _: Vec<OsString>,
 ) -> Result<i32, Error> {
@@ -188,11 +198,14 @@ fn check_command(
     };
     let mut resolved = Resolved::default();
     if look_up {
-        let (found, warnings) = names::resolve(&scope, &resolve::lookup);
-        for warning in warnings {
+        let found = names::resolve(&scope, &resolve::lookup);
+        for warning in found.warnings {
             let _ = writeln!(io::stderr(), "warning: {warning}");
         }
-        resolved = found;
+        if !found.refusals.is_empty() {
+            return Err(Error::Scope(found.refusals.join("\n")));
+        }
+        resolved = found.resolved;
     }
     let answer = check(&scope, subject, now, &resolved).map_err(Error::Scope)?;
     let mut out = Vec::new();
@@ -200,9 +213,19 @@ fn check_command(
         let _ = serde_json::to_writer(&mut out, &answer);
         out.push(b'\n');
     } else {
-        let word = if answer.inside { "yes" } else { "no" };
+        let word = match (answer.inside, answer.certain) {
+            (true, true) => "yes",
+            (true, false) => "not certain",
+            (false, _) => "no",
+        };
         let _ = writeln!(out, "{word}: {}: {}", answer.subject, answer.reason);
     }
     write_out(&out)?;
-    Ok(i32::from(!answer.inside))
+    Ok(if !answer.inside {
+        1
+    } else if answer.certain {
+        0
+    } else {
+        4
+    })
 }

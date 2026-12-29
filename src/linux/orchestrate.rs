@@ -6,9 +6,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,12 +41,14 @@ const GRACE: Duration = Duration::from_secs(8);
 const NAME_WATCH: Duration = Duration::from_secs(15);
 const MIN_RUN: i64 = 3_000;
 const MAX_ROUTES: usize = 20_000;
+const NOBODY: u32 = 65_534;
 
 pub struct RunOptions {
     pub scope: PathBuf,
     pub record: Option<PathBuf>,
     pub hide: Vec<String>,
     pub quiet: bool,
+    pub as_root: bool,
     pub program: Vec<OsString>,
 }
 
@@ -56,6 +58,7 @@ enum Msg {
     Jail(FromJail),
     JailGone(String),
     NameMoved(String, Vec<IpAddr>),
+    DenyMoved(String, Vec<IpAddr>),
 }
 
 struct Parts {
@@ -110,6 +113,7 @@ struct Prepared<'a> {
 
 /// The wall as it stands when the program may start: the parts, the pipes to them and the one table of the host.
 struct Session {
+    caveats: Vec<String>,
     _nat: HostNat,
     _parts: Parts,
     receiver: Receiver<Msg>,
@@ -157,13 +161,7 @@ pub fn run(options: &RunOptions) -> Result<i32, Error> {
     attempt
 }
 
-/// Everything that is looked at before anything is made. A refusal here leaves nothing behind.
-fn prepare(options: &RunOptions) -> Result<Prepared<'_>, Error> {
-    let signal_flag = Arc::new(AtomicBool::new(false));
-    let signal_number = Arc::new(AtomicI32::new(0));
-    watch_signals(&signal_flag, &signal_number)?;
-    let scope = Scope::load(&options.scope)?;
-    let now = Timestamp::now();
+fn check_moment(scope: &Scope, now: Timestamp) -> Result<(), Error> {
     match scope.moment(now) {
         Moment::Open => {}
         Moment::Ended => {
@@ -183,14 +181,28 @@ fn prepare(options: &RunOptions) -> Result<Prepared<'_>, Error> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Everything that is looked at before anything is made. A refusal here leaves nothing behind.
+fn prepare(options: &RunOptions) -> Result<Prepared<'_>, Error> {
+    let signal_flag = Arc::new(AtomicBool::new(false));
+    let signal_number = Arc::new(AtomicI32::new(0));
+    watch_signals(&signal_flag, &signal_number)?;
+    let scope = Scope::load(&options.scope)?;
+    let now = Timestamp::now();
+    check_moment(&scope, now)?;
     let Some(program_name) = options.program.first() else {
         return Err(Error::Usage("no program to run".to_owned()));
     };
     if !program_exists(program_name) {
-        return Err(Error::Program(format!(
-            "{}: not found",
-            clean(&program_name.to_string_lossy())
-        )));
+        let shown = clean(&program_name.to_string_lossy());
+        if std::path::Path::new(program_name).is_file() {
+            return Err(Error::NotRunnable(format!(
+                "{shown}: is a file but not a program that can be run"
+            )));
+        }
+        return Err(Error::Program(format!("{shown}: not found")));
     }
     if !rustix::process::geteuid().is_root() {
         return Err(Error::Setup(
@@ -198,8 +210,15 @@ fn prepare(options: &RunOptions) -> Result<Prepared<'_>, Error> {
         ));
     }
     let tools = Tools::find()?;
+    check_forwarding(scope.allow.iter().any(
+        |entry| matches!(entry, crate::scope::Entry::Net { span, .. } if span.family == Family::V6),
+    ))?;
 
-    let (resolved, warnings) = names::resolve(&scope, &resolve::lookup);
+    let found = names::resolve(&scope, &resolve::lookup);
+    if !found.refusals.is_empty() {
+        return Err(Error::Setup(found.refusals.join("\n")));
+    }
+    let (resolved, warnings) = (found.resolved, found.warnings);
     let policy = Policy::new(&scope, &resolved);
     if policy.allowed().is_empty() {
         return Err(Error::Setup(
@@ -219,6 +238,9 @@ fn prepare(options: &RunOptions) -> Result<Prepared<'_>, Error> {
     }
     let want_v6 = policy.allowed().has_family(Family::V6);
     check_forwarding(want_v6)?;
+    for warning in host_rule_warnings(&tools) {
+        always(&format!("warning: {warning}"));
+    }
 
     let close_at = scope.closes_at(now);
     if close_at.as_millisecond() - now_millis() < MIN_RUN {
@@ -226,7 +248,7 @@ fn prepare(options: &RunOptions) -> Result<Prepared<'_>, Error> {
             "the scope closes in a moment: nothing is started".to_owned(),
         ));
     }
-    let user = invoking_user()?;
+    let user = invoking_user(options.as_root)?;
     let mut avoid = policy.mentioned();
     for span in host_taken(&tools)?.all_spans() {
         avoid.add(span);
@@ -258,12 +280,22 @@ fn launch(prepared: &Prepared<'_>, say: &Say, record: &mut Record) -> Result<i32
     let detail = test_wall(prepared, &mut session)?;
     let scope = &prepared.scope;
     say.line(&report::header(scope));
+    for line in report::understood(scope, &prepared.resolved, &prepared.policy) {
+        say.line(&line);
+    }
     say.line(&format!(
         "wall: on and tested ({detail}); {} pinned; the program runs {}",
         report::counted(prepared.pinned.len(), "name", "names"),
         prepared.user.as_ref().map_or(
-            "as root with only the right to send raw packets".to_owned(),
-            |user| format!("as {}", clean(&user.name))
+            "as root, with only the right to send raw packets, because it was asked for".to_owned(),
+            |user| if user.uid == NOBODY {
+                format!(
+                    "as {} (started as root without sudo: --as-root keeps root)",
+                    clean(&user.name)
+                )
+            } else {
+                format!("as {}", clean(&user.name))
+            }
         )
     ));
     if let Some(rate) = scope.rate {
@@ -287,7 +319,12 @@ fn launch(prepared: &Prepared<'_>, say: &Say, record: &mut Record) -> Result<i32
     };
 
     let watcher_stop = Arc::new(AtomicBool::new(false));
-    start_name_watch(&prepared.pinned, &session.sender, &watcher_stop);
+    start_name_watch(
+        &prepared.pinned,
+        &prepared.resolved.deny,
+        &session.sender,
+        &watcher_stop,
+    );
     let mut outcome = supervise(
         &session.receiver,
         &mut session.wall,
@@ -302,6 +339,7 @@ fn launch(prepared: &Prepared<'_>, say: &Say, record: &mut Record) -> Result<i32
         },
     );
     watcher_stop.store(true, Ordering::SeqCst);
+    outcome.caveats.extend(session.caveats.iter().cloned());
 
     send_line(&mut session.wall, &ToWall::Finish).ok();
     let final_data = wait_final(&session.receiver, record, &prepared.policy, &mut outcome);
@@ -314,6 +352,15 @@ fn launch(prepared: &Prepared<'_>, say: &Say, record: &mut Record) -> Result<i32
         &outcome,
         final_data.as_deref(),
     ))
+}
+
+fn jail_config(prepared: &Prepared<'_>) -> JailConfig {
+    JailConfig {
+        user: prepared.user.clone(),
+        hide: prepared.options.hide.clone(),
+        resolver_v4: prepared.plan.v4.wall_inner,
+        resolver_v6: prepared.plan.v6.as_ref().map(|v6| v6.wall_inner),
+    }
 }
 
 /// Takes the table of the host, starts the wall and the jail and gives each its configuration.
@@ -384,15 +431,7 @@ fn make_wall(prepared: &Prepared<'_>) -> Result<Session, Error> {
         },
         Msg::JailGone,
     );
-    send_line(
-        &mut jail,
-        &JailConfig {
-            user: prepared.user.clone(),
-            hide: prepared.options.hide.clone(),
-            resolver_v4: plan.v4.wall_inner,
-            resolver_v6: plan.v6.as_ref().map(|v6| v6.wall_inner),
-        },
-    )?;
+    send_line(&mut jail, &jail_config(prepared))?;
     expect_jail(&receiver, flag, "start", |message| {
         matches!(message, FromJail::Ready)
     })?;
@@ -410,10 +449,15 @@ fn make_wall(prepared: &Prepared<'_>) -> Result<Session, Error> {
     })?;
     configure_host(&prepared.tools, plan, &host_interface)?;
     send_line(&mut jail, &ToJail::Net { plan: plan.clone() })?;
-    expect_jail(&receiver, flag, "network of the program", |message| {
-        matches!(message, FromJail::Configured)
+    let configured = expect_jail(&receiver, flag, "network of the program", |message| {
+        matches!(message, FromJail::Configured { .. })
     })?;
+    let caveats = match configured {
+        FromJail::Configured { caveats } => caveats,
+        _ => Vec::new(),
+    };
     Ok(Session {
+        caveats,
         _nat: nat,
         _parts: parts,
         receiver,
@@ -467,6 +511,7 @@ struct Outcome {
     got_out: bool,
     wall_lost: Option<String>,
     jail_lost: Option<String>,
+    caveats: Vec<String>,
 }
 
 /// What goes on while the program runs: the parts speak, the clock runs, signals come in.
@@ -544,6 +589,35 @@ impl Watch<'_> {
         }
     }
 
+    fn on_deny_moved(&mut self, name: &str, addresses: &[IpAddr]) {
+        let inside: Vec<String> = addresses
+            .iter()
+            .filter(|address| self.policy.permits(**address))
+            .map(ToString::to_string)
+            .collect();
+        always(&format!(
+            "the excluded name {} now answers differently: {}",
+            clean(name),
+            addresses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        self.record.line(&json!({"event": "name", "time": stamp(), "name": clean(name), "status": "excluded_name_changed", "now": addresses}), true);
+        if !inside.is_empty() {
+            self.outcome.caveats.push(format!(
+                "the excluded name {} moved to {}, which is on the list",
+                clean(name),
+                inside.join(", ")
+            ));
+            if !self.killed {
+                send_line(self.wall, &ToWall::Close).ok();
+            }
+            self.stop_hard();
+        }
+    }
+
     fn on_name_moved(&mut self, name: String, addresses: Vec<IpAddr>) {
         if self.name_reports.get(&name) == Some(&addresses) {
             return;
@@ -602,6 +676,7 @@ fn supervise(
                 return watch.outcome;
             }
             Ok(Msg::NameMoved(name, addresses)) => watch.on_name_moved(name, addresses),
+            Ok(Msg::DenyMoved(name, addresses)) => watch.on_deny_moved(&name, &addresses),
             Ok(Msg::Jail(_)) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return watch.outcome,
         }
@@ -647,6 +722,9 @@ fn wait_final(
     policy: &Policy,
     outcome: &mut Outcome,
 ) -> Option<Box<WallFinal>> {
+    if outcome.wall_lost.is_some() {
+        return None;
+    }
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         match receiver.recv_timeout(Duration::from_millis(100)) {
@@ -686,6 +764,7 @@ fn conclude(
 ) -> i32 {
     let mut evidence = Evidence {
         watched_from_before_start: true,
+        caveats: outcome.caveats.clone(),
         ..Evidence::default()
     };
     if let Some(data) = final_data {
@@ -699,6 +778,10 @@ fn conclude(
                 &json!({"event": "group", "verdict": group.verdict, "protocol": group.target.proto.name(), "destination": group.target.destination, "port": group.target.port, "connections": group.count}),
                 true,
             );
+        }
+        evidence.lost_by_the_watcher = data.watch_dropped.is_some_and(|dropped| dropped > 0);
+        for note in report::notes(data) {
+            always(&note);
         }
         if let Some(dropped) = data.rate_dropped
             && dropped > 0
@@ -735,6 +818,7 @@ fn conclude(
         outcome.stopped_by_scope,
         outcome.got_out,
         outcome.exit_code,
+        record.failed(),
     );
     let end = report::EndFacts {
         program_exit: outcome.exit_code,
@@ -743,10 +827,22 @@ fn conclude(
         proof: &proof,
         counts: &evidence.counts,
         rate_dropped: final_data.and_then(|data| data.rate_dropped),
+        invalid_dropped: final_data.and_then(|data| data.invalid_dropped),
         truncated: record.truncated(),
         time: Timestamp::now(),
     };
     record.line(&report::end_event(&end), true);
+    if record.failed() {
+        always(&format!(
+            "record: {} could not be written completely (is the disk full?), so it cannot be relied on",
+            clean(record_path)
+        ));
+        return if code == crate::EXIT_NOT_PROVEN {
+            code
+        } else {
+            crate::EXIT_RECORD_FAILED
+        };
+    }
     say.line(&format!("record: {}", clean(record_path)));
     code
 }
@@ -776,21 +872,80 @@ fn check_forwarding(want_v6: bool) -> Result<(), Error> {
         return Err(Error::Setup("forwarding of IPv4 is off on this machine, and the wall cannot reach the network without it. scopewall never changes this setting. Turn it on yourself with: sysctl -w net.ipv4.ip_forward=1".to_owned()));
     }
     if want_v6 && sysctl_read("net/ipv6/conf/all/forwarding")? != "1" {
-        return Err(Error::Setup("forwarding of IPv6 is off on this machine, and the scope has IPv6 addresses. scopewall never changes this setting. Turn it on yourself with: sysctl -w net.ipv6.conf.all.forwarding=1".to_owned()));
+        return Err(Error::Setup("forwarding of IPv6 is off on this machine, and the scope has IPv6 addresses. scopewall never changes this setting. Turn it on yourself with: sysctl -w net.ipv6.conf.all.forwarding=1. When this machine learns its IPv6 route from a router, switch router advertisements to being accepted with forwarding on first, or the route is lost: see the README".to_owned()));
     }
     Ok(())
 }
 
-fn invoking_user() -> Result<Option<UserSpec>, Error> {
-    let Some(uid) = std::env::var("SUDO_UID")
+/// What the rules of this machine do that the wall cannot see past: forwarded packets that are dropped, addresses that are rewritten.
+fn host_rule_warnings(tools: &Tools) -> Vec<String> {
+    let Ok(listing) = tools.nft(&["-j", "list", "ruleset"], None) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&listing) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut rewriting = false;
+    for item in value
+        .get("nftables")
+        .and_then(|list| list.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(chain) = item.get("chain")
+            && chain.get("hook").and_then(|hook| hook.as_str()) == Some("forward")
+            && chain.get("policy").and_then(|policy| policy.as_str()) == Some("drop")
+        {
+            let table = chain
+                .get("table")
+                .and_then(|name| name.as_str())
+                .unwrap_or("?");
+            let name = chain
+                .get("name")
+                .and_then(|name| name.as_str())
+                .unwrap_or("?");
+            found.push(format!(
+                "this machine drops forwarded packets by default (nft table {}, chain {}): hosts on the list may not answer unless the traffic of the wall is let through there",
+                clean(table),
+                clean(name)
+            ));
+        }
+        if let Some(rule) = item.get("rule") {
+            rewriting |= rule
+                .get("expr")
+                .and_then(|list| list.as_array())
+                .into_iter()
+                .flatten()
+                .any(|expression| {
+                    expression.get("dnat").is_some() || expression.get("redirect").is_some()
+                });
+        }
+    }
+    if rewriting {
+        found.push(
+            "this machine rewrites destination addresses (dnat or redirect): a packet to an address on the list may be sent elsewhere, where scopewall cannot see it".to_owned(),
+        );
+    }
+    found
+}
+
+fn invoking_user(as_root: bool) -> Result<Option<UserSpec>, Error> {
+    let uid = std::env::var("SUDO_UID")
         .ok()
         .and_then(|text| text.parse::<u32>().ok())
-    else {
-        return Ok(None);
+        .filter(|uid| *uid != 0);
+    let Some(uid) = uid else {
+        if as_root {
+            return Ok(None);
+        }
+        return Ok(Some(UserSpec {
+            uid: NOBODY,
+            gid: NOBODY,
+            name: "nobody".to_owned(),
+            home: "/nonexistent".to_owned(),
+        }));
     };
-    if uid == 0 {
-        return Ok(None);
-    }
     let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
         .map_err(|error| Error::io("could not look up the user that started this", error.into()))?;
     let Some(user) = user else {
@@ -907,7 +1062,7 @@ fn configure_host(tools: &Tools, plan: &Plan, interface: &str) -> Result<(), Err
         for key in ["accept_ra", "autoconf", "accept_dad"] {
             sysctl_set(&format!("net/ipv6/conf/{interface}/{key}"), "0")?;
         }
-    } else {
+    } else if std::path::Path::new("/proc/sys/net/ipv6/conf/all").exists() {
         sysctl_set(&format!("net/ipv6/conf/{interface}/disable_ipv6"), "1")?;
     }
     let batch = netscript::host_network(plan, interface);
@@ -1127,14 +1282,22 @@ fn expect_jail(
 
 fn start_name_watch(
     pinned: &BTreeMap<String, Vec<IpAddr>>,
+    excluded: &BTreeMap<String, Vec<IpAddr>>,
     sender: &Sender<Msg>,
     stop: &Arc<AtomicBool>,
 ) {
-    let names: Vec<String> = pinned.keys().cloned().collect();
-    if names.is_empty() {
+    let watched: Vec<(bool, String, Vec<IpAddr>)> = pinned
+        .iter()
+        .map(|(name, known)| (false, name.clone(), known.clone()))
+        .chain(
+            excluded
+                .iter()
+                .map(|(name, known)| (true, name.clone(), known.clone())),
+        )
+        .collect();
+    if watched.is_empty() {
         return;
     }
-    let pinned = Arc::new(Mutex::new(pinned.clone()));
     let (sender, stop) = (sender.clone(), Arc::clone(stop));
     thread::spawn(move || {
         let mut waited = Duration::ZERO;
@@ -1148,16 +1311,16 @@ fn start_name_watch(
                 continue;
             }
             waited = Duration::ZERO;
-            for name in &names {
+            for (is_excluded, name, known) in &watched {
                 if let Ok(mut now) = resolve::lookup(name) {
                     now.sort();
-                    let known = pinned
-                        .lock()
-                        .ok()
-                        .and_then(|map| map.get(name).cloned())
-                        .unwrap_or_default();
                     if now.iter().any(|address| !known.contains(address)) {
-                        let _ = sender.send(Msg::NameMoved(name.clone(), now));
+                        let message = if *is_excluded {
+                            Msg::DenyMoved(name.clone(), now)
+                        } else {
+                            Msg::NameMoved(name.clone(), now)
+                        };
+                        let _ = sender.send(message);
                     }
                 }
             }

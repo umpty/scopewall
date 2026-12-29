@@ -9,6 +9,7 @@ pub const UPLINK: &str = "swu";
 pub const COUNTER_REFUSED: &str = "refused";
 pub const COUNTER_LOCAL: &str = "refused_local";
 pub const COUNTER_RATE: &str = "ratelimited";
+pub const COUNTER_INVALID: &str = "invalid";
 
 #[derive(Clone, Debug)]
 pub struct WallRules {
@@ -25,7 +26,12 @@ pub struct WallRules {
 pub fn ruleset(rules: &WallRules) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "table inet {TABLE} {{");
-    for counter in [COUNTER_REFUSED, COUNTER_LOCAL, COUNTER_RATE] {
+    for counter in [
+        COUNTER_REFUSED,
+        COUNTER_LOCAL,
+        COUNTER_RATE,
+        COUNTER_INVALID,
+    ] {
         let _ = writeln!(out, "  counter {counter} {{ }}");
     }
     let families = [
@@ -96,14 +102,7 @@ pub fn ruleset(rules: &WallRules) -> String {
         "  chain output {{\n    type filter hook output priority 0; policy drop;\n    oifname \"lo\" accept\n    oifname \"{INNER}\" accept\n  }}"
     );
 
-    let _ = writeln!(
-        out,
-        "  chain forward {{\n    type filter hook forward priority 0; policy drop;"
-    );
-    let _ = writeln!(
-        out,
-        "    iifname \"{UPLINK}\" oifname \"{INNER}\" ct state established,related accept"
-    );
+    forward_head(&mut out);
     if has4 {
         forward_family(
             &mut out,
@@ -118,6 +117,21 @@ pub fn ruleset(rules: &WallRules) -> String {
     }
     let _ = writeln!(out, "    counter name \"{COUNTER_REFUSED}\" drop\n  }}\n}}");
     out
+}
+
+fn forward_head(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "  chain forward {{\n    type filter hook forward priority 0; policy drop;"
+    );
+    let _ = writeln!(
+        out,
+        "    iifname \"{UPLINK}\" oifname \"{INNER}\" ct state established,related accept"
+    );
+    let _ = writeln!(
+        out,
+        "    iifname \"{INNER}\" ct state invalid counter name \"{COUNTER_INVALID}\" drop"
+    );
 }
 
 fn forward_family(out: &mut String, family: &str, program: &str, set: &str, rate: Option<u32>) {

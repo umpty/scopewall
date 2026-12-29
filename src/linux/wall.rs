@@ -2,14 +2,13 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::AsFd;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::io::Errno;
-use rustix::net::{AddressFamily, RecvFlags, SocketType, eth, recv, socket, sockopt};
+use rustix::net::{AddressFamily, SocketType, eth, socket, sockopt};
 use rustix::process::{Signal, getppid, set_parent_process_death_signal};
 
 use crate::addrplan::{Plan, mac_text};
@@ -20,12 +19,15 @@ use crate::linux::sys::{now_millis, sysctl_set};
 use crate::linux::tools::Tools;
 use crate::netscript;
 use crate::nftscript::{self, WallRules};
+use crate::proof::{Selftest, judge_selftest};
 use crate::protocol::{FromWall, GroupWire, ToWall, WallConfig, WallFinal, spans_from_wire};
 use crate::ranges::SpanSet;
+use crate::ruleset;
 use crate::text::clean;
 
 use crate::netscript::{INNER_IF, PROGRAM_IF, UPLINK_IF};
-const CAPTURE_BUFFER: usize = 8 * 1024 * 1024;
+const CAPTURE_BUFFER: usize = 64 * 1024 * 1024;
+const KEPT_OF_A_FRAME: usize = 512;
 const MAX_NAMES: usize = 1000;
 const SELFTEST_WAIT: Duration = Duration::from_secs(3);
 
@@ -61,6 +63,9 @@ struct Shared {
     closed: AtomicBool,
     names: Mutex<BTreeMap<(String, String), u64>>,
     tcp_sessions: AtomicUsize,
+    watch: OwnedFd,
+    inner_link: AtomicU32,
+    uplink_link: AtomicU32,
 }
 
 pub fn main(arguments: &[String]) -> i32 {
@@ -137,11 +142,13 @@ fn build(
         rate: config.rate,
     };
     tools.nft(&["-f", "-"], Some(&nftscript::ruleset(&rules)))?;
-    verify_rules(&tools)?;
+    verify_rules(&tools, &allowed, plan.v6.is_some())?;
 
     let fd = socket(AddressFamily::PACKET, SocketType::RAW, Some(eth::ALL))
         .map_err(|error| Error::io("could not open the watch", error.into()))?;
     let _ = sockopt::set_socket_recv_buffer_size_force(&fd, CAPTURE_BUFFER);
+    super::capture::keep_only(&fd, u32::try_from(KEPT_OF_A_FRAME).unwrap_or(512))
+        .map_err(|error| Error::io("could not limit the watch", error))?;
     sockopt::set_socket_timeout(
         &fd,
         sockopt::Timeout::Recv,
@@ -152,9 +159,6 @@ fn build(
     let observer = Observer::new(
         allowed.clone(),
         Addresses {
-            wall_inner_mac: plan.macs.wall_inner,
-            wall_uplink_mac: plan.macs.wall_up,
-            host_uplink_mac: plan.macs.host_up,
             program_v4: plan.v4.program,
             program_v6: plan.v6.as_ref().map(|v6| v6.program),
             resolvers: std::iter::once(IpAddr::V4(plan.v4.wall_inner))
@@ -171,10 +175,13 @@ fn build(
         closed: AtomicBool::new(false),
         names: Mutex::new(BTreeMap::new()),
         tcp_sessions: AtomicUsize::new(0),
+        watch: fd,
+        inner_link: AtomicU32::new(0),
+        uplink_link: AtomicU32::new(0),
     });
     let watcher = {
         let shared = Arc::clone(&shared);
-        thread::spawn(move || watch(&fd, &shared))
+        thread::spawn(move || watch(&shared))
     };
     {
         let shared = Arc::clone(&shared);
@@ -297,7 +304,7 @@ fn harden(want_v6: bool) -> Result<(), Error> {
                 sysctl_set(&format!("net/ipv6/conf/{scope}/{key}"), "0")?;
             }
         }
-    } else {
+    } else if std::path::Path::new("/proc/sys/net/ipv6/conf/all").exists() {
         for scope in ["all", "default"] {
             sysctl_set(&format!("net/ipv6/conf/{scope}/disable_ipv6"), "1")?;
         }
@@ -305,44 +312,17 @@ fn harden(want_v6: bool) -> Result<(), Error> {
     Ok(())
 }
 
-fn verify_rules(tools: &Tools) -> Result<(), Error> {
+fn verify_rules(tools: &Tools, allowed: &SpanSet, v6: bool) -> Result<(), Error> {
     let listing = tools.nft(&["-j", "list", "ruleset"], None)?;
-    let value: serde_json::Value = serde_json::from_str(&listing)
-        .map_err(|_| Error::Setup("the rules of the wall cannot be read back".to_owned()))?;
-    let mut dropping = Vec::new();
-    for item in value
-        .get("nftables")
-        .and_then(|list| list.as_array())
-        .into_iter()
-        .flatten()
-    {
-        if let Some(chain) = item.get("chain")
-            && chain.get("table").and_then(|t| t.as_str()) == Some(nftscript::TABLE)
-            && chain.get("policy").and_then(|p| p.as_str()) == Some("drop")
-            && let Some(hook) = chain.get("hook").and_then(|h| h.as_str())
-        {
-            dropping.push(hook.to_owned());
-        }
-    }
-    dropping.sort();
-    if dropping != ["forward", "input", "output"] {
-        return Err(Error::Setup(
-            "the wall does not drop by default on all three paths".to_owned(),
-        ));
-    }
-    let other_tables = value
-        .get("nftables")
-        .and_then(|list| list.as_array())
-        .into_iter()
-        .flatten()
-        .filter(|item| item.get("table").is_some())
-        .count();
-    if other_tables != 1 {
-        return Err(Error::Setup(
-            "the wall has rules that it did not make".to_owned(),
-        ));
-    }
-    Ok(())
+    ruleset::check(
+        &listing,
+        &ruleset::Expect {
+            table: nftscript::TABLE.to_owned(),
+            allowed: allowed.clone(),
+            v6,
+        },
+    )
+    .map_err(Error::Setup)
 }
 
 /// What the kernel dropped or found wrong on the way in, to explain a count that does not match.
@@ -443,6 +423,14 @@ impl State {
             "netns",
             &host,
         ])?;
+        for (name, slot) in [
+            (INNER_IF, &shared.inner_link),
+            (UPLINK_IF, &shared.uplink_link),
+        ] {
+            let index = link_index(tools, name)
+                .ok_or_else(|| Error::Setup(format!("the link {name} has no number")))?;
+            slot.store(index, Ordering::SeqCst);
+        }
         tools.ip_batch(&netscript::wall_addresses(&plan))?;
         let routes = netscript::wall_routes(&plan, &self.allowed);
         if !routes.is_empty() {
@@ -561,33 +549,24 @@ impl State {
             let _ = self.tools.ip(&[family, "route", "del", route]);
         }
         let dropped = nft_counter(&self.tools, nftscript::COUNTER_REFUSED).unwrap_or(0);
-        if counts.refused < refused_before + expected {
-            return (
-                false,
-                format!(
-                    "the watch saw {} of {expected} probes",
-                    counts.refused - refused_before
-                ),
-            );
-        }
-        if violations > 0 || counts.left_the_wall > 0 || counts.unexpected_on_uplink > 0 {
-            return (
-                false,
-                "a probe to an address that is not on the list left the wall".to_owned(),
-            );
-        }
-        if dropped <= dropped_before {
-            return (
-                false,
-                "the rules of the wall did not drop the probe that had a route".to_owned(),
-            );
-        }
+        let outcome = judge_selftest(&Selftest {
+            expected,
+            seen_refused: counts.refused.saturating_sub(refused_before),
+            violations: u64::try_from(violations).unwrap_or(u64::MAX),
+            left_the_wall: counts.left_the_wall,
+            unexpected_on_uplink: counts.unexpected_on_uplink,
+            dropped_by_the_rules: dropped.saturating_sub(dropped_before),
+        });
+        let detail = match outcome {
+            Ok(detail) => detail,
+            Err(problem) => return (false, problem),
+        };
         thread::sleep(Duration::from_millis(300));
         if let Ok(mut observer) = shared.observer.lock() {
             observer.forget_connections();
         }
         self.rebase();
-        (true, format!("{expected} probes refused, none left"))
+        (true, detail)
     }
 
     /// Takes the links down. What the program's side still sends then (reports of its own kernel, sent after the program
@@ -656,25 +635,40 @@ impl State {
             other_groups,
             violations,
             rate_dropped,
+            invalid_dropped: nft_counter(&self.tools, nftscript::COUNTER_INVALID),
+            watch_dropped: super::capture::dropped(&shared.watch).ok().map(u64::from),
             names,
             closed_by_the_wall: shared.closed.load(Ordering::SeqCst),
         }
     }
 }
 
-fn watch(fd: &impl AsFd, shared: &Shared) {
-    let mut buffer = vec![0u8; 512];
+fn watch(shared: &Shared) {
+    let mut buffer = vec![0u8; KEPT_OF_A_FRAME];
     loop {
-        match recv(fd, &mut buffer[..], RecvFlags::empty()) {
-            Ok((count, _)) => {
-                let frame = buffer.get(..count.min(512)).unwrap_or(&[]);
-                let events = match shared.observer.lock() {
+        match super::capture::receive(&shared.watch, &mut buffer) {
+            Ok(seen) => {
+                let frame = buffer
+                    .get(..seen.length.min(KEPT_OF_A_FRAME))
+                    .unwrap_or(&[]);
+                let inner = shared.inner_link.load(Ordering::SeqCst);
+                let uplink = shared.uplink_link.load(Ordering::SeqCst);
+                let event = match shared.observer.lock() {
                     Ok(mut observer) => {
-                        [observer.watch_program(frame), observer.watch_uplink(frame)]
+                        if seen.link == inner && !seen.outgoing {
+                            observer.watch_program(frame)
+                        } else if seen.link == uplink && seen.outgoing {
+                            observer.watch_uplink(frame)
+                        } else if seen.link == uplink {
+                            observer.watch_downlink(frame);
+                            None
+                        } else {
+                            None
+                        }
                     }
                     Err(_) => return,
                 };
-                for event in events.into_iter().flatten() {
+                if let Some(event) = event {
                     let urgent = !matches!(
                         event,
                         Event::Connection {
@@ -685,7 +679,12 @@ fn watch(fd: &impl AsFd, shared: &Shared) {
                     shared.out.send(&FromWall::Event { event }, urgent);
                 }
             }
-            Err(Errno::AGAIN | Errno::INTR) => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
                 if shared.stop.load(Ordering::SeqCst) {
                     return;
                 }
@@ -701,6 +700,12 @@ fn watch(fd: &impl AsFd, shared: &Shared) {
             }
         }
     }
+}
+
+fn link_index(tools: &Tools, name: &str) -> Option<u32> {
+    let text = tools.ip(&["-j", "link", "show", "dev", name]).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    u32::try_from(value.get(0)?.get("ifindex")?.as_u64()?).ok()
 }
 
 fn note_name(shared: &Shared, name: &str, outcome: &str) {

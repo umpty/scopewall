@@ -146,6 +146,41 @@ pub fn host_network(plan: &Plan, interface: &str) -> String {
     out
 }
 
+/// The program must see the loopback and one working interface. The idle tunnel devices that the kernel
+/// makes in every namespace may be there, as long as they are down and without addresses.
+pub fn check_interfaces(listing: &str) -> Result<(), String> {
+    let value: serde_json::Value = serde_json::from_str(listing)
+        .map_err(|_| "the interfaces of the jail cannot be read".to_owned())?;
+    let mut up = Vec::new();
+    for link in value.as_array().into_iter().flatten() {
+        let name = link
+            .get("ifname")
+            .and_then(|name| name.as_str())
+            .unwrap_or("?");
+        let is_up = link
+            .get("flags")
+            .and_then(|flags| flags.as_array())
+            .is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some("UP")));
+        let addresses = link
+            .get("addr_info")
+            .and_then(|list| list.as_array())
+            .map_or(0, Vec::len);
+        if name != "lo" && name != "eth0" && (is_up || addresses > 0) {
+            return Err(format!(
+                "the jail has an active interface that it should not have: {}",
+                crate::text::clean(name)
+            ));
+        }
+        if is_up && name != "lo" {
+            up.push(name.to_owned());
+        }
+    }
+    if up != ["eth0"] {
+        return Err("the jail has no working interface".to_owned());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +272,27 @@ mod tests {
         assert!(text.contains("route add fd00:1::/64 via fd00:2::2 dev sw42"));
         assert!(text.contains("addr add 100.64.0.5/30 dev sw42"));
         assert!(!host_network(&plan(false), "sw42").contains("fd00"));
+    }
+
+    #[test]
+    fn the_program_sees_the_loopback_one_working_interface_and_nothing_else_that_is_active() {
+        let idle = r#"[{"ifname":"lo","flags":["LOOPBACK","UP"],"addr_info":[{}]},{"ifname":"tunl0","flags":["NOARP"],"addr_info":[]},{"ifname":"eth0","flags":["UP"],"addr_info":[{}]}]"#;
+        assert_eq!(check_interfaces(idle), Ok(()));
+        let extra = idle.replace(
+            r#""ifname":"tunl0","flags":["NOARP"]"#,
+            r#""ifname":"tunl0","flags":["UP"]"#,
+        );
+        assert!(check_interfaces(&extra).unwrap_err().contains("tunl0"));
+        let addressed = idle.replace(
+            r#""flags":["NOARP"],"addr_info":[]"#,
+            r#""flags":["NOARP"],"addr_info":[{}]"#,
+        );
+        assert!(check_interfaces(&addressed).unwrap_err().contains("tunl0"));
+        let none = idle.replace(
+            r#""flags":["UP"],"addr_info":[{}]}]"#,
+            r#""flags":[],"addr_info":[]}]"#,
+        );
+        assert!(check_interfaces(&none).unwrap_err().contains("no working"));
+        assert!(check_interfaces("x").is_err());
     }
 }

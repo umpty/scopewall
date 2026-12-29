@@ -11,6 +11,7 @@ use crate::text::clean;
 pub struct Answer {
     pub subject: String,
     pub inside: bool,
+    pub certain: bool,
     pub reason: String,
 }
 
@@ -26,6 +27,19 @@ pub fn check(
         Err(_) => name_answer(scope, subject)?,
     };
     let subject = clean(subject);
+    let unlooked = !Scope::names_in(&scope.deny).is_empty() && resolved.deny.is_empty();
+    let certain = !(listed.0 && unlooked && IpAddr::from_str(&subject).is_ok());
+    let listed = if certain {
+        listed
+    } else {
+        (
+            true,
+            format!(
+                "{}, but a denied name is not looked up without --resolve and may take this address away",
+                listed.1
+            ),
+        )
+    };
     let (inside, reason) = match scope.moment(now) {
         Moment::Open => listed,
         Moment::Ended => (
@@ -46,6 +60,7 @@ pub fn check(
     Ok(Answer {
         subject,
         inside,
+        certain: certain || !inside,
         reason,
     })
 }
@@ -134,10 +149,28 @@ deny = ["10.20.0.7", "admin.acme.example"]
     const NIGHT: &str = "2027-01-10T23:00:00Z";
 
     #[test]
+    fn a_yes_is_not_certain_while_a_denied_name_is_not_looked_up() {
+        let answer = run("10.20.5.5", NIGHT);
+        assert!(answer.inside);
+        assert!(!answer.certain);
+        assert!(answer.reason.contains("denied name is not looked up"));
+        let text = FILE.replace(", \"admin.acme.example\"", "");
+        let scope = Scope::parse(&text).unwrap();
+        let answer = check(
+            &scope,
+            "10.20.5.5",
+            NIGHT.parse().unwrap(),
+            &Resolved::default(),
+        )
+        .unwrap();
+        assert!(answer.inside && answer.certain);
+    }
+
+    #[test]
     fn inside_and_outside() {
         let answer = run("10.20.5.5", NIGHT);
         assert!(answer.inside);
-        assert_eq!(answer.reason, "allowed by 10.20.0.0/16");
+        assert!(answer.reason.starts_with("allowed by 10.20.0.0/16"));
         let answer = run("10.99.0.1", NIGHT);
         assert!(!answer.inside);
         assert!(answer.reason.starts_with("not in any range"));
@@ -175,7 +208,7 @@ deny = ["10.20.0.7", "admin.acme.example"]
             "{}",
             answer.reason
         );
-        assert!(answer.reason.ends_with("(allowed by 10.20.0.0/16)"));
+        assert!(answer.reason.contains("allowed by 10.20.0.0/16"));
         let answer = run("10.20.5.5", "2027-02-01T23:00:00Z");
         assert!(!answer.inside);
         assert!(

@@ -65,7 +65,7 @@ fn a_program_that_does_not_exist_is_127_before_anything_is_made() {
     assert_eq!(code, 127);
     assert!(err.contains("no-such-program-anywhere: not found"), "{err}");
     let (code, _) = run(&path, &["/etc/passwd"]);
-    assert_eq!(code, 127);
+    assert_eq!(code, 126);
     let (code, _) = run(&path, &["/no/such/dir/program"]);
     assert_eq!(code, 127);
 }

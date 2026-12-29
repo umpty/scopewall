@@ -184,3 +184,33 @@ fn hostile_characters_never_reach_the_terminal() {
     assert_eq!(code, 3);
     assert!(!out.contains('\u{1b}') && !err.contains('\u{1b}'));
 }
+
+#[test]
+fn a_yes_that_a_denied_name_could_undo_says_not_certain_and_exits_four() {
+    let directory = tempfile::tempdir().unwrap();
+    let text = SCOPE.replace("\"10.20.0.7\"", "\"10.20.0.7\", \"admin.acme.example\"");
+    let path = scope_file(directory.path(), &text);
+    let (code, out, _) = run(&path, &["10.20.5.5"]);
+    assert_eq!(code, 4);
+    assert!(
+        out.starts_with("not certain: 10.20.5.5: allowed by 10.20.0.0/16"),
+        "{out}"
+    );
+    let (code, out, _) = run(&path, &["--json", "10.20.5.5"]);
+    assert_eq!(code, 4);
+    assert!(out.contains("\"certain\":false"), "{out}");
+    assert_eq!(run(&path, &["203.0.113.9"]).0, 1);
+}
+
+#[test]
+fn a_range_written_with_a_hyphen_is_refused_with_its_line() {
+    let directory = tempfile::tempdir().unwrap();
+    let text = SCOPE.replace("\"10.20.0.7\"", "\"10.20.0.12-13\"");
+    let path = scope_file(directory.path(), &text);
+    let (code, _, err) = run(&path, &["10.20.5.5"]);
+    assert_eq!(code, 3);
+    assert!(
+        err.contains("line 6") && err.contains("write a network"),
+        "{err}"
+    );
+}

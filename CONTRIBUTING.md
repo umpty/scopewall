@@ -16,7 +16,7 @@ runs the lint, tests and audit of CI. `make fmt` formats. A change is ready when
 
 ## The lab
 
-`make lab` makes a small network of containers (three hosts on a list, three hosts that are not, a name server and the machine that runs scopewall), builds the project in the machine and tries to get out. It needs Docker, and the machine is a privileged container of its own. It runs on its own in CI (`lab.yml`), and `make mutants` takes the safety checks away one at a time and shows that the lab notices.
+`make lab-static` runs the cases that depend on the build through the static build that ships (musl). `make lab` makes a small network of containers (three hosts on a list, three hosts that are not, a name server and the machine that runs scopewall), builds the project in the machine and tries to get out. It needs Docker, and the machine is a privileged container of its own. It runs on its own in CI (`lab.yml`), and `make mutants` takes the safety checks away one at a time and shows that the lab notices.
 
 Tests only go between these containers and on the loopback address. Nothing in the lab is aimed at a host of anybody else.
 
@@ -25,4 +25,4 @@ Tests only go between these containers and on the loopback address. Nothing in t
 ## Deviations from the handbook
 
 - `UNCOVERED` in `project.mk` names `src/linux/`. Those files make and enter namespaces, talk to the kernel and need root. They are thin: what can be decided without the kernel (scope, ranges, hours, packets, the resolver, the rules, the proof, the report) is in the other files and is tested there with the coverage floor. The files under `src/linux/` are exercised by the lab.
-- One module, `src/linux/control.rs`, uses `unsafe` to own an inherited pipe: the pipes between the parts of the wall are passed on by number, and Rust cannot make an owned file of a number without it. The block has its reason, and everything else keeps `unsafe_code = "deny"`.
+- Two modules use `unsafe`. `src/linux/control.rs` owns an inherited pipe: the pipes between the parts of the wall are passed on by number, and Rust cannot make an owned file of a number without it. `src/linux/capture.rs` reads a frame together with the link and the direction that the kernel reports, limits how much of a frame is kept, and reads how many frames were dropped: the safe interfaces do not give those. Each block has its reason, and everything else keeps `unsafe_code = "deny"`.

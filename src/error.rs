@@ -10,6 +10,8 @@ pub enum Error {
     Setup(String),
     #[error("{0}")]
     Program(String),
+    #[error("{0}")]
+    NotRunnable(String),
     #[error("{context}: {source}")]
     Io { context: String, source: io::Error },
 }

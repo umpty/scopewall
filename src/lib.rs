@@ -16,6 +16,7 @@ pub mod ranges;
 pub mod record;
 pub mod report;
 pub mod resolve;
+pub mod ruleset;
 pub mod scope;
 pub mod text;
 
@@ -24,3 +25,4 @@ pub mod linux;
 
 pub const EXIT_NOT_STARTED: i32 = 70;
 pub const EXIT_NOT_PROVEN: i32 = 71;
+pub const EXIT_RECORD_FAILED: i32 = 72;
