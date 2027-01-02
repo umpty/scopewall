@@ -108,25 +108,26 @@ TOML
   expect_eq "inherited: the outside hosts heard no datagram" "$(heard swl-out | grep -c udp)" "0"
   m sh -c 'rm -f /tmp/lab/inherit2.jsonl'
   docker exec -d "$MACHINE" sh -c 'sleep 4; python3 /tmp/agent_server.py /tmp/late.sock 10.77.7.21 /tmp/agent.log'
+  docker exec -d "$MACHINE" sh -c 'sleep 4; python3 /tmp/agent_server.py /run/late.sock 10.77.7.21 /tmp/agent.log'
   out=$(docker exec -i -w /tmp -e SUDO_UID=1000 -e SUDO_GID=1000 -e SUDO_USER=tester -e SSH_AUTH_SOCK=/run/xdg/s.sock -e DOCKER_HOST=unix:///var/run/docker.sock -e DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "$MACHINE" "$BIN" run --scope /tmp/lab/inherit.toml --record /tmp/lab/inherit2.jsonl -- sh -c '
     sleep 6
     python3 - <<PY
 import socket, os
-for path in ("/tmp/late.sock", "/home/tester/.ssh/agent.sock", "/tmp/d1/d2/d3/d4/d5/d6/g.sock", "/run/xdg/s.sock"):
+for path in ("/tmp/late.sock", "/run/late.sock", "/home/tester/.ssh/agent.sock", "/tmp/d1/d2/d3/d4/d5/d6/g.sock", "/run/xdg/s.sock"):
     s = socket.socket(socket.AF_UNIX)
     try: s.connect(path); print("CONNECTED", path)
     except Exception as e: print("closed", path)
 PY
     echo "env=[$SSH_AUTH_SOCK][$DOCKER_HOST][$DBUS_SESSION_BUS_ADDRESS]"' 2>&1)
   echo "$out" | sed 's/^/     | /' | grep -E "CONNECTED|closed|env=|inside" | head -8
-  expect "inherited: no helper was reachable: made later in /tmp, deep in a directory, in the home directory" has_none "$out" CONNECTED
+  expect "inherited: no helper was reachable: made later in /tmp or /run, deep in a directory, in the home directory" has_none "$out" CONNECTED
   expect_eq "inherited: the agent that acts for others was never reached" "$(m sh -c 'cat /tmp/agent.log | wc -l | tr -d " "')" "0"
   expect_eq "inherited: variables that point at helpers are gone" "$(echo "$out" | grep '^env=')" "env=[][][]"
   expect "inherited: the last line says what the answer covers" has_all "$out" 'as far as the own network of the program goes'
   out=$(m sh -c "cd /run/xdg && $BIN run --scope /tmp/lab/inherit.toml --record /tmp/lab/inherit3.jsonl -- true" 2>&1); local code=$?
   expect_eq "inherited: a current directory in a hidden place stops the start (70)" "$code" "70"
   expect "inherited: and says so" has_all "$out" 'current directory'
-  m sh -c 'pkill -f agent_server.py; rm -rf /run/xdg /tmp/d1 /home/tester/.ssh/agent.sock /tmp/late.sock'
+  m sh -c 'pkill -f agent_server.py; rm -rf /run/xdg /tmp/d1 /home/tester/.ssh/agent.sock /tmp/late.sock /run/late.sock'
 }
 
 case_scans() {

@@ -24,7 +24,7 @@ CHANGES = [
             ("src/linux/init.rs", r"state\s*\.set_current\(\)\s*\.map_err\(\|error\| setup\(\"capabilities\", error\)\)\?;", "let _ = state;"),
         ],
     ),
-    ("/run is not hidden", ["ways_out"], [("src/linux/jail.rs", r'(mount\(\s*Some\("tmpfs"\),\s*)"/run"', r'\1"/mnt"')]),
+    ("/run is not hidden", ["inherited"], [("src/linux/jail.rs", r'(mount\(\s*Some\("tmpfs"\),\s*)"/run"', r'\1"/mnt"')]),
     ("the resolver answers every name", ["ways_out"], [("src/dnswire.rs", r"return \(respond\(query, Rcode::NxDomain, &\[\]\), Outcome::UnknownName\);", "return (respond(query, Rcode::NoError, &[IpAddr::from([10, 77, 7, 21])]), Outcome::Answered);")]),
     ("the proof counts nothing", ["cargo:proof"], [("src/proof.rs", r"Some\(kernel\) if kernel == counts\.from_program => \{\}", "Some(_) => {}")]),
     ("deny does not win", ["denied"], [("src/scope.rs", r"allowed\.subtract\(\*span\);", "let _ = span;")]),
