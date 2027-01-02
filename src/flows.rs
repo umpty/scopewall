@@ -252,11 +252,12 @@ impl Observer {
         self.leaving(&frame)
     }
 
-    /// A frame that came back from the host on the uplink: only the ones that carry an internet packet count as an answer.
+    /// A frame that came back from the host on the uplink. It is an answer only when it comes from an address on the list:
+    /// the machine itself announces its names on a new link, and its firewall sends refusals of its own.
     pub fn watch_downlink(&mut self, bytes: &[u8]) {
         if let Some(frame) = packet::parse(bytes)
             && let Body::Ip(ip) = frame.body
-            && !is_neighbour_chatter(&ip)
+            && self.allowed.contains(ip.source)
         {
             self.counts.answers_from_host += 1;
         }
@@ -657,6 +658,24 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn only_packets_from_addresses_on_the_list_count_as_answers() {
+        let mut observer = observer();
+        let from = |source: &str| {
+            ethernet(
+                W,
+                P,
+                0x0800,
+                &ip4(v4(source), v4("100.64.0.2"), 1, &[3, 10, 0, 0, 0, 0, 0, 0]),
+            )
+        };
+        observer.watch_downlink(&from("100.64.9.1"));
+        observer.watch_downlink(&from("203.0.113.9"));
+        assert_eq!(observer.counts().answers_from_host, 0);
+        observer.watch_downlink(&from("10.20.0.5"));
+        assert_eq!(observer.counts().answers_from_host, 1);
     }
 
     #[test]

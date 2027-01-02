@@ -130,11 +130,20 @@ pub enum ToJail {
 #[serde(tag = "msg", rename_all = "snake_case")]
 pub enum FromJail {
     Ready,
-    Configured { caveats: Vec<String> },
+    Configured {
+        caveats: Vec<String>,
+        remarks: Vec<String>,
+    },
     SelftestSent,
-    Started { init_pid: i32 },
-    Exited { code: i32 },
-    Failed { reason: String },
+    Started {
+        init_pid: i32,
+    },
+    Exited {
+        code: i32,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 #[cfg(test)]

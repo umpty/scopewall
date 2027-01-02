@@ -20,6 +20,7 @@ use serde_json::json;
 use crate::addrplan::{self, Plan};
 use crate::error::Error;
 use crate::flows::{Event, Verdict};
+use crate::hostrules;
 use crate::linux::nat::HostNat;
 use crate::linux::sys::{now_millis, random_u64, sysctl_read, sysctl_set};
 use crate::linux::tools::Tools;
@@ -363,6 +364,17 @@ fn jail_config(prepared: &Prepared<'_>) -> JailConfig {
     }
 }
 
+/// Says what the view of the program has to remark, and keeps what stops the proof.
+fn view_caveats(configured: FromJail) -> Vec<String> {
+    let FromJail::Configured { caveats, remarks } = configured else {
+        return Vec::new();
+    };
+    for remark in remarks {
+        always(&format!("warning: {}", clean(&remark)));
+    }
+    caveats
+}
+
 /// Takes the table of the host, starts the wall and the jail and gives each its configuration.
 fn make_wall(prepared: &Prepared<'_>) -> Result<Session, Error> {
     let host_interface = format!("sw{}", std::process::id());
@@ -452,10 +464,7 @@ fn make_wall(prepared: &Prepared<'_>) -> Result<Session, Error> {
     let configured = expect_jail(&receiver, flag, "network of the program", |message| {
         matches!(message, FromJail::Configured { .. })
     })?;
-    let caveats = match configured {
-        FromJail::Configured { caveats } => caveats,
-        _ => Vec::new(),
-    };
+    let caveats = view_caveats(configured);
     Ok(Session {
         caveats,
         _nat: nat,
@@ -879,55 +888,9 @@ fn check_forwarding(want_v6: bool) -> Result<(), Error> {
 
 /// What the rules of this machine do that the wall cannot see past: forwarded packets that are dropped, addresses that are rewritten.
 fn host_rule_warnings(tools: &Tools) -> Vec<String> {
-    let Ok(listing) = tools.nft(&["-j", "list", "ruleset"], None) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&listing) else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    let mut rewriting = false;
-    for item in value
-        .get("nftables")
-        .and_then(|list| list.as_array())
-        .into_iter()
-        .flatten()
-    {
-        if let Some(chain) = item.get("chain")
-            && chain.get("hook").and_then(|hook| hook.as_str()) == Some("forward")
-            && chain.get("policy").and_then(|policy| policy.as_str()) == Some("drop")
-        {
-            let table = chain
-                .get("table")
-                .and_then(|name| name.as_str())
-                .unwrap_or("?");
-            let name = chain
-                .get("name")
-                .and_then(|name| name.as_str())
-                .unwrap_or("?");
-            found.push(format!(
-                "this machine drops forwarded packets by default (nft table {}, chain {}): hosts on the list may not answer unless the traffic of the wall is let through there",
-                clean(table),
-                clean(name)
-            ));
-        }
-        if let Some(rule) = item.get("rule") {
-            rewriting |= rule
-                .get("expr")
-                .and_then(|list| list.as_array())
-                .into_iter()
-                .flatten()
-                .any(|expression| {
-                    expression.get("dnat").is_some() || expression.get("redirect").is_some()
-                });
-        }
-    }
-    if rewriting {
-        found.push(
-            "this machine rewrites destination addresses (dnat or redirect): a packet to an address on the list may be sent elsewhere, where scopewall cannot see it".to_owned(),
-        );
-    }
-    found
+    tools
+        .nft(&["-j", "list", "ruleset"], None)
+        .map_or_else(|_| Vec::new(), |listing| hostrules::warnings(&listing))
 }
 
 fn invoking_user(as_root: bool) -> Result<Option<UserSpec>, Error> {
