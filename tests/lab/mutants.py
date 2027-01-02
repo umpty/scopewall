@@ -61,6 +61,12 @@ CHANGES = [
     ("root stays root without being asked", ["root_rights"], [("src/linux/orchestrate.rs", r"if as_root \{", "if true {")]),
     ("a kill at the start can leave the program running", ["kill_at_start"], [("src/linux/init.rs", r"watch_jail\(tie, &program_pid, &jail_gone\);", "let _ = tie;")]),
     ("the watch does not count the frames from the program", ["cargo:flows"], [("src/flows.rs", r"self\.counts\.from_program \+= 1;\s*let Some\(frame\)", "self.counts.from_program += 0;\n        let Some(frame)")]),
+    ("every packet from the machine counts as an answer", ["cargo:flows"], [("src/flows.rs", r"&& self\.allowed\.contains\(ip\.source\)", "")]),
+    ("a chain that ends in a refusal is not told", ["cargo:hostrules"], [("src/hostrules.rs", r"\.is_some_and\(\|rule\| refuses_all\(rule\)\)", ".is_some_and(|_| false)")]),
+    ("a relative resolver link is not resolved", ["cargo:paths"], [
+        ("src/paths.rs", r"if let Ok\(real\) = std::fs::canonicalize\(path\) \{", "if let Ok(real) = std::fs::read_link(path) {"),
+    ]),
+    ("a socket listed under its first name only", ["cargo:paths"], [("src/paths.rs", r"found\.insert\(PathBuf::from\(stem\)\);", "let _ = stem;")]),
     ("a child of the program outlives it", ["no_traces"], [("src/linux/jail.rs", r"unshare\(CloneFlags::CLONE_NEWPID\)", "unshare(CloneFlags::empty())")]),
 ]
 
