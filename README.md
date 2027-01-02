@@ -105,11 +105,10 @@ no: 10.77.7.13: denied by 10.77.7.13, which wins over 10.77.7.8/29
 | `hours`, `timezone` | Optional, together. A daily window in local time, which may cross midnight. The clocks that go forward or back are followed. |
 | `allow` | Required. Networks (`10.20.0.0/16`), addresses, names. Not wider than /8 for IPv4 and /32 for IPv6. Never loopback, link-local, multicast or the unspecified address. Names are plain ASCII, with no wildcards. |
 | `deny` | Optional. Wins over `allow`, also for the addresses of names. |
-
-Everything on the list is understood completely, or the run does not start and the line and the reason are written down. A range such as `10.20.0.12-13` is refused (write `10.20.0.12/31`). A name that has no answer, on either list, refuses the run, and so does a name with more than 16 addresses. Names are asked as complete names: the search domains of the machine are never added. A name on `deny` is watched during the run: when it gets an address that is on the list, the run is stopped (71).
-
-
 | `rate` | Optional. At most this many new connections a second, and a tenth of that more at once. Over it, the first packet of a connection is dropped. |
+
+Everything on the list is understood completely, or the run does not start and the line and the reason are written down. A range such as `10.20.0.12-13` is refused (write `10.20.0.12/31`). A name that has no answer, on either list, refuses the run, and so does a name with more than 16 addresses. Names are asked as complete names: the search domains of the machine are never added. A name on `deny` is looked up again every 15 seconds during the run: when it has got an address that is on the list, the run is stopped (71). Until then, for up to 15 seconds, the program can reach that address.
+
 
 A file with a mistake is refused with every mistake listed, and the exit code is 3. A file that others can write to is refused too. There is no option to switch the wall off, to widen the scope or to run without one.
 
@@ -122,7 +121,7 @@ A file with a mistake is refused with every mistake listed, and the exit code is
 - When scopewall is killed, even with `kill -9`, the program has no network at once and is stopped. The kernel removes what was made for it within a second.
 - No route, rule or setting that exists is changed. For the time of the run the machine has one more link (`sw` and the number of the process) and one more table (`scopewall` and the number), with the routes of that link. See [docs/how-it-works.md](docs/how-it-works.md).
 - The program runs as the user that called `sudo`, with one right left: sending raw packets. Started as root without `sudo`, it runs as `nobody`; `--as-root` keeps root, still with that one right, and with `/proc/sys` and `/proc/sysrq-trigger` read only.
-- What existed before the start does not come along: every open file above number 2 is closed in the program, the variables that point at helper programs (`SSH_AUTH_SOCK`, `DOCKER_HOST`, `DBUS_SESSION_BUS_ADDRESS` and the like) are removed, `/run` and `/var/run` are empty, `/tmp` and `/var/tmp` are new empty ones (256 MiB each, gone when the run ends), and sockets found in `/dev/shm` and in the home directory of the program are covered. A current directory in one of the replaced places stops the start.
+- What existed before the start does not come along: every open file above number 2 is closed in the program, the variables that point at helper programs (`SSH_AUTH_SOCK`, `DOCKER_HOST`, `DBUS_SESSION_BUS_ADDRESS` and the like) are removed, `/run` and `/var/run` are empty, `/tmp` and `/var/tmp` are new empty ones (256 MiB each, gone when the run ends), every local socket that the kernel lists with its path is covered, wherever it is, and so are the sockets found in `/dev/shm` and in the home directory of the program. A very large or deep home is not searched to the end, which is said at the start. A current directory in one of the replaced places stops the start.
 - Before the start it writes what it understood of the list, names with their addresses.
 - Packets outside any connection (the FIN, NULL and Xmas scans of nmap) cannot be carried: they are dropped, counted and told at the end, because the answer of such a scan is not real.
 - When forwarded packets are dropped by a firewall of the machine, or addresses are rewritten (dnat), it says so at the start; when packets left and nothing at all came back, it says that at the end.
@@ -146,7 +145,7 @@ A file with a mistake is refused with every mistake listed, and the exit code is
 ### Limits
 
 - A host on the list can pass traffic on to others. A name on a shared address (a CDN) allows everybody at that address, and the name in the TLS greeting is not looked at. With Encrypted Client Hello it could not be.
-- The program is not stopped from asking a process of the same user on the same machine to connect for it, such as a terminal multiplexer or an agent that holds a shared connection. The places where such sockets usually are (`/run`, `/var/run`, `/tmp`, `/var/tmp`, `/dev/shm`, the home directory) are replaced or covered, and a socket that somebody makes later in the home directory is not. Hide other paths with `--hide`.
+- The program is not stopped from asking a process of the same user on the same machine to connect for it, such as a terminal multiplexer or an agent that holds a shared connection. The sockets that exist at the start are covered. One that is made later outside `/run`, `/var/run`, `/tmp`, `/var/tmp` and `/dev/shm` is not, and neither is one of a container that the search of the home directory does not reach. Hide other paths with `--hide`.
 - A scanner that sees its probes dropped by `rate` reports ports as filtered. Give the scanner its own limit as well.
 - No listener for connections coming in. A program that needs one does not work.
 - No names with wildcards and no other lookups: the program cannot ask about anything else. A tool that wants to look up the name of every address finds none.
@@ -155,7 +154,7 @@ A file with a mistake is refused with every mistake listed, and the exit code is
 - Packets outside any connection (FIN, NULL and Xmas scans) are dropped, not carried.
 - The entries that the kernel keeps for connections that were translated are removed by the kernel itself after a time.
 - A program that ends while its children still run takes them with it: when the program ends, the run is over.
-- A Ctrl-C in a terminal reaches the program more than once, and a program that uses Ctrl-C for itself is ended after 8 seconds.
+- A Ctrl-C in a terminal reaches the program more than once, and a program that uses Ctrl-C for itself is ended after 8 seconds. A second Ctrl-C ends the run at once: there is no summary and no answer whether it stayed inside, and the record has no last line.
 - The program sees the link names of the machine in `/sys/class/net`, not its own.
 - A 32-bit program on a 64-bit machine is not supported: the filter on sockets knows one kind of processor.
 - A program that goes to the background ends with the run; one line says how many processes were ended.

@@ -16,7 +16,7 @@ runs the lint, tests and audit of CI. `make fmt` formats. A change is ready when
 
 ## The lab
 
-`make lab-static` runs the cases that depend on the build through the static build that ships (musl). `make lab` makes a small network of containers (three hosts on a list, three hosts that are not, a name server and the machine that runs scopewall), builds the project in the machine and tries to get out. It needs Docker, and the machine is a privileged container of its own. It runs on its own in CI (`lab.yml`), and `make mutants` takes the safety checks away one at a time and shows that the lab notices.
+`make lab-host BIN=path` runs the cases that need a whole Ubuntu 24.04 machine (the resolver of systemd, an ordinary home, ufw, firewalld); it changes that machine, so it runs in CI and on machines that are thrown away. `make lab-static` runs the cases that depend on the build through the static build that ships (musl). `make lab` makes a small network of containers (three hosts on a list, three hosts that are not, a name server and the machine that runs scopewall), builds the project in the machine and tries to get out. It needs Docker, and the machine is a privileged container of its own. It runs on its own in CI (`lab.yml`), and `make mutants` takes the safety checks away one at a time and shows that the lab notices.
 
 Tests only go between these containers and on the loopback address. Nothing in the lab is aimed at a host of anybody else.
 

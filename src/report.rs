@@ -74,7 +74,7 @@ pub fn notes(data: &WallFinal) -> Vec<String> {
     }
     if data.counts.left_the_wall > 0 && data.counts.answers_from_host == 0 {
         notes.push(format!(
-            "no answer came back at all for the {} that left: if answers were expected, a firewall on this machine may be dropping forwarded packets",
+            "no answer came back at all from an address on the list, for the {} that left: if answers were expected, a firewall on this machine may be dropping forwarded packets",
             counted(usize::try_from(data.counts.left_the_wall).unwrap_or(usize::MAX), "packet", "packets")
         ));
     }

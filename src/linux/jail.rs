@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -24,6 +25,7 @@ use crate::error::Error;
 use crate::linux::sys::sysctl_set;
 use crate::linux::tools::Tools;
 use crate::netscript;
+use crate::paths;
 use crate::protocol::{FromJail, JailConfig, ToJail};
 
 const MAX_SOCKET_SCAN: usize = 300_000;
@@ -79,6 +81,7 @@ struct Jail<'a> {
     asked_to_stop: Option<Instant>,
     tie: Option<(OwnedFd, OwnedFd)>,
     caveats: Vec<String>,
+    sockets: BTreeSet<PathBuf>,
 }
 
 fn run(control: super::control::Control, program: &[OsString]) -> Result<i32, Error> {
@@ -109,6 +112,11 @@ impl<'a> Jail<'a> {
             Error::Setup("the configuration of the jail is not readable".to_owned())
         })?;
 
+        // The list belongs to the network of the machine, so it is read before the program gets its own.
+        let sockets = paths::bound_sockets(
+            &fs::read_to_string("/proc/net/unix")
+                .map_err(|error| Error::io("could not list the sockets of the machine", error))?,
+        );
         unshare(CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWIPC)
             .map_err(|error| {
                 Error::io(
@@ -154,6 +162,7 @@ impl<'a> Jail<'a> {
             asked_to_stop: None,
             tie: None,
             caveats: Vec::new(),
+            sockets,
         })
     }
 
@@ -205,11 +214,13 @@ impl<'a> Jail<'a> {
     fn handle(&mut self, message: ToJail) -> Result<(), Error> {
         match message {
             ToJail::Net { plan } => {
-                self.caveats = configure(&self.tools, &plan, &self.config)?;
+                let found = configure(&self.tools, &plan, &self.config, &self.sockets)?;
+                self.caveats = found.caveats;
                 send(
                     &mut self.writer,
                     &FromJail::Configured {
                         caveats: self.caveats.clone(),
+                        remarks: found.remarks,
                     },
                 );
             }
@@ -293,7 +304,12 @@ fn probes(v4: Ipv4Addr, v6: Option<Ipv6Addr>) {
     }
 }
 
-fn configure(tools: &Tools, plan: &Plan, config: &JailConfig) -> Result<Vec<String>, Error> {
+fn configure(
+    tools: &Tools,
+    plan: &Plan,
+    config: &JailConfig,
+    sockets: &BTreeSet<PathBuf>,
+) -> Result<View, Error> {
     if plan.v6.is_some() {
         for scope in ["all", "default"] {
             for key in [
@@ -313,7 +329,7 @@ fn configure(tools: &Tools, plan: &Plan, config: &JailConfig) -> Result<Vec<Stri
     let batch = netscript::program_network(plan);
     tools.ip_batch(&batch)?;
     check_interfaces(tools)?;
-    make_view(config)
+    make_view(config, sockets)
 }
 
 fn check_interfaces(tools: &Tools) -> Result<(), Error> {
@@ -321,10 +337,16 @@ fn check_interfaces(tools: &Tools) -> Result<(), Error> {
     netscript::check_interfaces(&text).map_err(Error::Setup)
 }
 
-fn make_view(config: &JailConfig) -> Result<Vec<String>, Error> {
+/// What could not be covered, and what was not searched to the end.
+struct View {
+    caveats: Vec<String>,
+    remarks: Vec<String>,
+}
+
+fn make_view(config: &JailConfig, sockets: &BTreeSet<PathBuf>) -> Result<View, Error> {
     let here = std::env::current_dir()
         .map_err(|error| Error::io("could not find the current directory", error))?;
-    let resolv_target = resolv_conf_target();
+    let resolv_target = paths::real_target(Path::new("/etc/resolv.conf"));
     let tmpfs_flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
     mount(
         Some("tmpfs"),
@@ -367,28 +389,24 @@ fn make_view(config: &JailConfig) -> Result<Vec<String>, Error> {
             })?;
         }
     }
-    let mut caveats = Vec::new();
+    let mut view = View {
+        caveats: Vec::new(),
+        remarks: Vec::new(),
+    };
+    cover_sockets(sockets, &mut view);
     let home = config
         .user
         .as_ref()
         .map_or_else(|| "/root".to_owned(), |user| user.home.clone());
-    for root in ["/dev/shm", home.as_str()] {
-        let mut scan = Scan::default();
-        hide_sockets(Path::new(root), 0, &mut scan);
-        if scan.failed > 0 {
-            caveats.push(format!(
-                "{} socket{} in {} could not be covered",
-                scan.failed,
-                if scan.failed == 1 { "" } else { "s" },
-                crate::text::clean(root)
-            ));
-        }
-        if scan.incomplete {
-            caveats.push(format!(
-                "{} is too large or too deep to be searched for sockets completely",
-                crate::text::clean(root)
-            ));
-        }
+    let home = Path::new(&home);
+    let roots = [
+        PathBuf::from("/dev/shm"),
+        home.join(".ssh"),
+        home.join(".docker"),
+        home.to_owned(),
+    ];
+    for root in &roots {
+        search(root, &mut view);
     }
     std::env::set_current_dir(&here).map_err(|_| {
         Error::Setup(format!(
@@ -396,24 +414,54 @@ fn make_view(config: &JailConfig) -> Result<Vec<String>, Error> {
             crate::text::clean(&here.display().to_string())
         ))
     })?;
-    Ok(caveats)
+    Ok(view)
 }
 
-fn resolv_conf_target() -> PathBuf {
-    let mut path = PathBuf::from("/etc/resolv.conf");
-    for _ in 0..8 {
-        match fs::read_link(&path) {
-            Ok(link) => {
-                path = if link.is_absolute() {
-                    link
-                } else {
-                    path.parent().unwrap_or(Path::new("/etc")).join(link)
-                };
-            }
-            Err(_) => break,
-        }
+/// Covers the sockets that the kernel knows by their path. One that is not there any more, or lies in a place
+/// that has been replaced, needs nothing.
+fn cover_sockets(sockets: &BTreeSet<PathBuf>, view: &mut View) {
+    let failed = sockets
+        .iter()
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_socket()))
+        .filter(|path| !cover(path))
+        .count();
+    if failed > 0 {
+        view.caveats.push(format!(
+            "{failed} helper socket{} of this machine could not be covered",
+            if failed == 1 { "" } else { "s" }
+        ));
     }
-    path
+}
+
+fn cover(path: &Path) -> bool {
+    mount(
+        Some("/dev/null"),
+        path,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .is_ok()
+}
+
+/// The list of the kernel has no container sockets and does not say where a relative name lies, so the places
+/// where such sockets usually are get searched as well, as far as that goes in a moment.
+fn search(root: &Path, view: &mut View) {
+    let mut scan = Scan::default();
+    hide_sockets(root, 0, &mut scan);
+    let shown = crate::text::clean(&root.display().to_string());
+    if scan.failed > 0 {
+        view.caveats.push(format!(
+            "{} socket{} in {shown} could not be covered",
+            scan.failed,
+            if scan.failed == 1 { "" } else { "s" },
+        ));
+    }
+    if scan.incomplete {
+        view.remarks.push(format!(
+            "{shown} is too large or too deep to be searched completely: a helper socket there that the kernel does not list by its path, such as one of a container, stays reachable"
+        ));
+    }
 }
 
 fn install_resolv_conf(target: &Path, config: &JailConfig) -> Result<(), Error> {
@@ -478,15 +526,7 @@ fn hide_sockets(directory: &Path, depth: usize, scan: &mut Scan) {
             continue;
         };
         if kind.is_socket() {
-            if mount(
-                Some("/dev/null"),
-                &path,
-                None::<&str>,
-                MsFlags::MS_BIND,
-                None::<&str>,
-            )
-            .is_err()
-            {
+            if !cover(&path) {
                 scan.failed += 1;
             }
         } else if kind.is_dir() {
