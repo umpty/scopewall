@@ -82,7 +82,7 @@ One command installs and updates it on Linux, with the umpty installer or Homebr
 
 ## Deviations
 
-- The Linux archives of the release workflow and the macOS and Windows jobs of the template do not fit a tool that runs on Linux only. The ones that cannot build it are left out when the first release is prepared.
+- The tool runs on Linux only, so the release builds no macOS or Windows archives.
 - The tests that make a network (`make lab`) need Docker and run in their own workflow. `make test` holds the parts that need no root: the files under `src/linux/` are named in `UNCOVERED` because they need root and a kernel, and what can be decided without them lives elsewhere and is tested there.
 
 ## Done
