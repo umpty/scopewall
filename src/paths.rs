@@ -96,8 +96,8 @@ mod tests {
             0000000000000000: 00000002 00000000 00010000 0001 01 20002 @/tmp/abstract\n\
             0000000000000000: 00000003 00000000 00000000 0001 03 20003\n\
             0000000000000000: 00000002 00000000 00010000 0001 01 20004 relative.sock\n\
-            0000000000000000: 00000002 00000000 00010000 0001 01   7 /home/a b/s p\n\
-            0000000000000000: 00000002 00000000 00010000 0001 01 20005 /home/u/.ssh/cm.AbCdEfGhIjKlMnOp\n";
+            0000000000000000: 00000002 00000000 00010000 0001 01   7 /home/alice/a b/s p\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 20005 /home/alice/.ssh/cm.AbCdEfGhIjKlMnOp\n";
         let found: Vec<String> = bound_sockets(listing)
             .iter()
             .map(|path| path.display().to_string())
@@ -105,9 +105,9 @@ mod tests {
         assert_eq!(
             found,
             [
-                "/home/a b/s p",
-                "/home/u/.ssh/cm",
-                "/home/u/.ssh/cm.AbCdEfGhIjKlMnOp",
+                "/home/alice/a b/s p",
+                "/home/alice/.ssh/cm",
+                "/home/alice/.ssh/cm.AbCdEfGhIjKlMnOp",
                 "/srv/x/helper.sock",
             ]
         );

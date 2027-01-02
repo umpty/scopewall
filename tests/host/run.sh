@@ -30,9 +30,12 @@ cleanup() {
   rm -f /etc/systemd/resolved.conf.d/swhost.conf
   systemctl restart systemd-resolved
   userdel -r swtester >/dev/null 2>&1
+  if [ -n "$resolv_link" ]; then ln -sfn "$resolv_link" /etc/resolv.conf; else mv /etc/resolv.conf.swhost /etc/resolv.conf; fi
   rm -rf "$DIR"
 }
 trap cleanup EXIT
+resolv_link=$(readlink /etc/resolv.conf)
+[ -n "$resolv_link" ] || cp /etc/resolv.conf "$(dirname /etc/resolv.conf)/resolv.conf.swhost"
 
 mkdir -p "$DIR/records"
 chmod 755 "$DIR" "$DIR/records"
@@ -43,7 +46,12 @@ chmod 644 "$DIR/scope.toml"
 mkdir -p /etc/systemd/resolved.conf.d
 printf '[Resolve]\nLLMNR=yes\nMulticastDNS=yes\n' > /etc/systemd/resolved.conf.d/swhost.conf
 systemctl restart systemd-resolved
-[ "${FLAT_RESOLV:-}" = yes ] && ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+# the resolver file as Ubuntu installs it
+if [ "${FLAT_RESOLV:-}" = yes ]; then
+  ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+else
+  ln -sfn ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+fi
 
 ip netns add swhost
 ip link add swh0 type veth peer name swh1 netns swhost
@@ -135,9 +143,14 @@ ufw --force disable >/dev/null
 iptables -P FORWARD ACCEPT
 
 echo "== firewalld, as installed"
-command -v firewall-cmd >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q firewalld >/dev/null
+if ! command -v firewall-cmd >/dev/null; then
+  apt-get update -q >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -q firewalld >/dev/null
+fi
 systemctl start firewalld
 sleep 3
+equals "firewalld: it runs" "$(firewall-cmd --state 2>&1)" running
+echo "     | last rules of its forward chain:"
+nft list chain inet firewalld filter_FORWARD 2>&1 | tail -6 | sed 's/^/     | /'
 iptables -P FORWARD ACCEPT
 firewall_case firewalld
 systemctl stop firewalld
