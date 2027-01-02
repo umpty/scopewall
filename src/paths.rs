@@ -105,9 +105,9 @@ mod tests {
         assert_eq!(
             found,
             [
-                "/home/alice/a b/s p",
                 "/home/alice/.ssh/cm",
                 "/home/alice/.ssh/cm.AbCdEfGhIjKlMnOp",
+                "/home/alice/a b/s p",
                 "/srv/x/helper.sock",
             ]
         );
